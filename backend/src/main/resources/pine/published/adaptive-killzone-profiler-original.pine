@@ -342,25 +342,26 @@ f_pushLimitedLabel(array<label> levelLabels, label levelLabel, int maxCount) =>
         if array.size(levelLabels) > maxCount
             label.delete(array.shift(levelLabels))
 
-f_upsertHorizontalLine(line levelLine, int x1, int x2, float y, color levelColor, int levelWidth) =>
+// Use stored bar times so long ranges do not require a historical time buffer.
+f_upsertHorizontalLine(line levelLine, int startTime, int endTime, float y, color levelColor, int levelWidth) =>
     line updatedLine = levelLine
     if na(updatedLine)
-        updatedLine := line.new(x1, y, x2, y, xloc = xloc.bar_index, extend = extend.none, color = levelColor, style = line.style_solid, width = levelWidth)
+        updatedLine := line.new(startTime, y, endTime, y, xloc = xloc.bar_time, extend = extend.none, color = levelColor, style = line.style_solid, width = levelWidth)
     else
-        line.set_xy1(updatedLine, x1, y)
-        line.set_xy2(updatedLine, x2, y)
+        line.set_xy1(updatedLine, startTime, y)
+        line.set_xy2(updatedLine, endTime, y)
         line.set_color(updatedLine, levelColor)
         line.set_width(updatedLine, levelWidth)
         line.set_style(updatedLine, line.style_solid)
     updatedLine
 
-f_upsertMidLabel(label levelLabel, int x1, int x2, float y, string levelText, color levelColor) =>
-    int midBar = x1 + int(math.floor((x2 - x1) * 0.5))
+f_upsertMidLabel(label levelLabel, int startTime, int endTime, float y, string levelText, color levelColor) =>
+    int midTime = startTime + int((endTime - startTime) / 2)
     label updatedLabel = levelLabel
     if na(updatedLabel)
-        updatedLabel := label.new(midBar, y, levelText, xloc = xloc.bar_index, yloc = yloc.price, style = label.style_none, textcolor = levelColor, size = size.tiny)
+        updatedLabel := label.new(midTime, y, levelText, xloc = xloc.bar_time, yloc = yloc.price, style = label.style_none, textcolor = levelColor, size = size.tiny)
     else
-        label.set_x(updatedLabel, midBar)
+        label.set_x(updatedLabel, midTime)
         label.set_y(updatedLabel, y)
         label.set_text(updatedLabel, levelText)
         label.set_textcolor(updatedLabel, levelColor)
@@ -368,12 +369,12 @@ f_upsertMidLabel(label levelLabel, int x1, int x2, float y, string levelText, co
         label.set_size(updatedLabel, size.tiny)
     updatedLabel
 
-f_createHorizontalLine(int x1, int x2, float y, color levelColor, int levelWidth) =>
-    line.new(x1, y, x2, y, xloc = xloc.bar_index, extend = extend.none, color = levelColor, style = line.style_solid, width = levelWidth)
+f_createHorizontalLine(int startTime, int endTime, float y, color levelColor, int levelWidth) =>
+    line.new(startTime, y, endTime, y, xloc = xloc.bar_time, extend = extend.none, color = levelColor, style = line.style_solid, width = levelWidth)
 
-f_createMidLabel(int x1, int x2, float y, string levelText, color levelColor) =>
-    int midBar = x1 + int(math.floor((x2 - x1) * 0.5))
-    label.new(midBar, y, levelText, xloc = xloc.bar_index, yloc = yloc.price, style = label.style_none, textcolor = levelColor, size = size.tiny)
+f_createMidLabel(int startTime, int endTime, float y, string levelText, color levelColor) =>
+    int midTime = startTime + int((endTime - startTime) / 2)
+    label.new(midTime, y, levelText, xloc = xloc.bar_time, yloc = yloc.price, style = label.style_none, textcolor = levelColor, size = size.tiny)
 
 f_deleteLine(line levelLine) =>
     if not na(levelLine)
@@ -948,7 +949,7 @@ f_drawSessionSeparators(secondSessionStarted, secondSessionEnded, secondSessionS
 f_drawSessionSeparators(thirdSessionStarted, thirdSessionEnded, thirdSessionSeparatorClr)
 
 // --- Logic: Daily H / L ---
-var int dailyStartBar = na
+var int dailyStartTime = na
 var float dailyHigh = na
 var float dailyLow = na
 var line activeDailyHodLine = na
@@ -967,7 +968,7 @@ if isNewDay
         else
             activeDailyHodLine := f_deleteLine(activeDailyHodLine)
             activeDailyLodLine := f_deleteLine(activeDailyLodLine)
-    dailyStartBar := bar_index
+    dailyStartTime := time
     dailyHigh := high
     dailyLow := low
 else
@@ -975,19 +976,19 @@ else
     dailyLow := na(dailyLow) ? low : math.min(dailyLow, low)
 
 if dailyLevelsVisible and showDailyHOD
-    activeDailyHodLine := f_upsertHorizontalLine(activeDailyHodLine, dailyStartBar, bar_index, dailyHigh, dailyHodColor, dailyLevelsWidth)
+    activeDailyHodLine := f_upsertHorizontalLine(activeDailyHodLine, dailyStartTime, time, dailyHigh, dailyHodColor, dailyLevelsWidth)
 else
     activeDailyHodLine := f_deleteLine(activeDailyHodLine)
 
 if dailyLevelsVisible and showDailyLOD
-    activeDailyLodLine := f_upsertHorizontalLine(activeDailyLodLine, dailyStartBar, bar_index, dailyLow, dailyLodColor, dailyLevelsWidth)
+    activeDailyLodLine := f_upsertHorizontalLine(activeDailyLodLine, dailyStartTime, time, dailyLow, dailyLodColor, dailyLevelsWidth)
 else
     activeDailyLodLine := f_deleteLine(activeDailyLodLine)
 
 // --- Logic: Session H / L ---
 var bool firstSessionTrackingActive = false
-var int firstSessionStartBar = na
-var int firstSessionLastBar = na
+var int firstSessionStartTime = na
+var int firstSessionLastTime = na
 var float firstSessionHigh = na
 var float firstSessionLow = na
 var line firstSessionHodLine = na
@@ -996,8 +997,8 @@ var label firstSessionHodLabel = na
 var label firstSessionLodLabel = na
 
 var bool secondSessionTrackingActive = false
-var int secondSessionStartBar = na
-var int secondSessionLastBar = na
+var int secondSessionStartTime = na
+var int secondSessionLastTime = na
 var float secondSessionHigh = na
 var float secondSessionLow = na
 var line secondSessionHodLine = na
@@ -1006,8 +1007,8 @@ var label secondSessionHodLabel = na
 var label secondSessionLodLabel = na
 
 var bool thirdSessionTrackingActive = false
-var int thirdSessionStartBar = na
-var int thirdSessionLastBar = na
+var int thirdSessionStartTime = na
+var int thirdSessionLastTime = na
 var float thirdSessionHigh = na
 var float thirdSessionLow = na
 var line thirdSessionHodLine = na
@@ -1027,142 +1028,142 @@ bool thirdSessionShouldFinalize = thirdSessionTrackingActive and thirdSessionEnd
 
 if firstSessionStarted
     firstSessionTrackingActive := true
-    firstSessionStartBar := bar_index
-    firstSessionLastBar := na
+    firstSessionStartTime := time
+    firstSessionLastTime := na
     firstSessionHigh := na
     firstSessionLow := na
     if firstSessionOwnsBar
-        firstSessionLastBar := bar_index
+        firstSessionLastTime := time
         firstSessionHigh := high
         firstSessionLow := low
 else if firstSessionTrackingActive and firstSessionOwnsBar
-    firstSessionLastBar := bar_index
+    firstSessionLastTime := time
     firstSessionHigh := na(firstSessionHigh) ? high : math.max(firstSessionHigh, high)
     firstSessionLow := na(firstSessionLow) ? low : math.min(firstSessionLow, low)
 
 if firstSessionTrackingActive and firstSessionOwnsBar and firstSessionShouldDisplay and showSessionHOD
-    firstSessionHodLine := f_upsertHorizontalLine(firstSessionHodLine, firstSessionStartBar, firstSessionLastBar, firstSessionHigh, sessionHodColor, sessionLevelsWidth)
-    firstSessionHodLabel := f_upsertMidLabel(firstSessionHodLabel, firstSessionStartBar, firstSessionLastBar, firstSessionHigh, "H", sessionHodColor)
+    firstSessionHodLine := f_upsertHorizontalLine(firstSessionHodLine, firstSessionStartTime, firstSessionLastTime, firstSessionHigh, sessionHodColor, sessionLevelsWidth)
+    firstSessionHodLabel := f_upsertMidLabel(firstSessionHodLabel, firstSessionStartTime, firstSessionLastTime, firstSessionHigh, "H", sessionHodColor)
 else
     firstSessionHodLine := f_deleteLine(firstSessionHodLine)
     firstSessionHodLabel := f_deleteLabel(firstSessionHodLabel)
 
 if firstSessionTrackingActive and firstSessionOwnsBar and firstSessionShouldDisplay and showSessionLOD
-    firstSessionLodLine := f_upsertHorizontalLine(firstSessionLodLine, firstSessionStartBar, firstSessionLastBar, firstSessionLow, sessionLodColor, sessionLevelsWidth)
-    firstSessionLodLabel := f_upsertMidLabel(firstSessionLodLabel, firstSessionStartBar, firstSessionLastBar, firstSessionLow, "L", sessionLodColor)
+    firstSessionLodLine := f_upsertHorizontalLine(firstSessionLodLine, firstSessionStartTime, firstSessionLastTime, firstSessionLow, sessionLodColor, sessionLevelsWidth)
+    firstSessionLodLabel := f_upsertMidLabel(firstSessionLodLabel, firstSessionStartTime, firstSessionLastTime, firstSessionLow, "L", sessionLodColor)
 else
     firstSessionLodLine := f_deleteLine(firstSessionLodLine)
     firstSessionLodLabel := f_deleteLabel(firstSessionLodLabel)
 
 if firstSessionShouldFinalize
     if sessionLevelsVisible and showAllSessionLevels
-        if showSessionHOD and not na(firstSessionStartBar) and not na(firstSessionLastBar) and not na(firstSessionHigh)
-            line firstFinalHodLine = f_createHorizontalLine(firstSessionStartBar, firstSessionLastBar, firstSessionHigh, sessionHodColor, sessionLevelsWidth)
-            label firstFinalHodLabel = f_createMidLabel(firstSessionStartBar, firstSessionLastBar, firstSessionHigh, "H", sessionHodColor)
+        if showSessionHOD and not na(firstSessionStartTime) and not na(firstSessionLastTime) and not na(firstSessionHigh)
+            line firstFinalHodLine = f_createHorizontalLine(firstSessionStartTime, firstSessionLastTime, firstSessionHigh, sessionHodColor, sessionLevelsWidth)
+            label firstFinalHodLabel = f_createMidLabel(firstSessionStartTime, firstSessionLastTime, firstSessionHigh, "H", sessionHodColor)
             f_pushLimitedLine(sessionHodHistoryLines, firstFinalHodLine, MAX_SESSION_HOD_LINES)
             f_pushLimitedLabel(sessionHodHistoryLabels, firstFinalHodLabel, MAX_SESSION_HOD_LINES)
-        if showSessionLOD and not na(firstSessionStartBar) and not na(firstSessionLastBar) and not na(firstSessionLow)
-            line firstFinalLodLine = f_createHorizontalLine(firstSessionStartBar, firstSessionLastBar, firstSessionLow, sessionLodColor, sessionLevelsWidth)
-            label firstFinalLodLabel = f_createMidLabel(firstSessionStartBar, firstSessionLastBar, firstSessionLow, "L", sessionLodColor)
+        if showSessionLOD and not na(firstSessionStartTime) and not na(firstSessionLastTime) and not na(firstSessionLow)
+            line firstFinalLodLine = f_createHorizontalLine(firstSessionStartTime, firstSessionLastTime, firstSessionLow, sessionLodColor, sessionLevelsWidth)
+            label firstFinalLodLabel = f_createMidLabel(firstSessionStartTime, firstSessionLastTime, firstSessionLow, "L", sessionLodColor)
             f_pushLimitedLine(sessionLodHistoryLines, firstFinalLodLine, MAX_SESSION_LOD_LINES)
             f_pushLimitedLabel(sessionLodHistoryLabels, firstFinalLodLabel, MAX_SESSION_LOD_LINES)
     firstSessionTrackingActive := false
-    firstSessionStartBar := na
-    firstSessionLastBar := na
+    firstSessionStartTime := na
+    firstSessionLastTime := na
     firstSessionHigh := na
     firstSessionLow := na
 
 if secondSessionStarted
     secondSessionTrackingActive := true
-    secondSessionStartBar := bar_index
-    secondSessionLastBar := na
+    secondSessionStartTime := time
+    secondSessionLastTime := na
     secondSessionHigh := na
     secondSessionLow := na
     if secondSessionOwnsBar
-        secondSessionLastBar := bar_index
+        secondSessionLastTime := time
         secondSessionHigh := high
         secondSessionLow := low
 else if secondSessionTrackingActive and secondSessionOwnsBar
-    secondSessionLastBar := bar_index
+    secondSessionLastTime := time
     secondSessionHigh := na(secondSessionHigh) ? high : math.max(secondSessionHigh, high)
     secondSessionLow := na(secondSessionLow) ? low : math.min(secondSessionLow, low)
 
 if secondSessionTrackingActive and secondSessionOwnsBar and secondSessionShouldDisplay and showSessionHOD
-    secondSessionHodLine := f_upsertHorizontalLine(secondSessionHodLine, secondSessionStartBar, secondSessionLastBar, secondSessionHigh, sessionHodColor, sessionLevelsWidth)
-    secondSessionHodLabel := f_upsertMidLabel(secondSessionHodLabel, secondSessionStartBar, secondSessionLastBar, secondSessionHigh, "H", sessionHodColor)
+    secondSessionHodLine := f_upsertHorizontalLine(secondSessionHodLine, secondSessionStartTime, secondSessionLastTime, secondSessionHigh, sessionHodColor, sessionLevelsWidth)
+    secondSessionHodLabel := f_upsertMidLabel(secondSessionHodLabel, secondSessionStartTime, secondSessionLastTime, secondSessionHigh, "H", sessionHodColor)
 else
     secondSessionHodLine := f_deleteLine(secondSessionHodLine)
     secondSessionHodLabel := f_deleteLabel(secondSessionHodLabel)
 
 if secondSessionTrackingActive and secondSessionOwnsBar and secondSessionShouldDisplay and showSessionLOD
-    secondSessionLodLine := f_upsertHorizontalLine(secondSessionLodLine, secondSessionStartBar, secondSessionLastBar, secondSessionLow, sessionLodColor, sessionLevelsWidth)
-    secondSessionLodLabel := f_upsertMidLabel(secondSessionLodLabel, secondSessionStartBar, secondSessionLastBar, secondSessionLow, "L", sessionLodColor)
+    secondSessionLodLine := f_upsertHorizontalLine(secondSessionLodLine, secondSessionStartTime, secondSessionLastTime, secondSessionLow, sessionLodColor, sessionLevelsWidth)
+    secondSessionLodLabel := f_upsertMidLabel(secondSessionLodLabel, secondSessionStartTime, secondSessionLastTime, secondSessionLow, "L", sessionLodColor)
 else
     secondSessionLodLine := f_deleteLine(secondSessionLodLine)
     secondSessionLodLabel := f_deleteLabel(secondSessionLodLabel)
 
 if secondSessionShouldFinalize
     if sessionLevelsVisible and showAllSessionLevels
-        if showSessionHOD and not na(secondSessionStartBar) and not na(secondSessionLastBar) and not na(secondSessionHigh)
-            line secondFinalHodLine = f_createHorizontalLine(secondSessionStartBar, secondSessionLastBar, secondSessionHigh, sessionHodColor, sessionLevelsWidth)
-            label secondFinalHodLabel = f_createMidLabel(secondSessionStartBar, secondSessionLastBar, secondSessionHigh, "H", sessionHodColor)
+        if showSessionHOD and not na(secondSessionStartTime) and not na(secondSessionLastTime) and not na(secondSessionHigh)
+            line secondFinalHodLine = f_createHorizontalLine(secondSessionStartTime, secondSessionLastTime, secondSessionHigh, sessionHodColor, sessionLevelsWidth)
+            label secondFinalHodLabel = f_createMidLabel(secondSessionStartTime, secondSessionLastTime, secondSessionHigh, "H", sessionHodColor)
             f_pushLimitedLine(sessionHodHistoryLines, secondFinalHodLine, MAX_SESSION_HOD_LINES)
             f_pushLimitedLabel(sessionHodHistoryLabels, secondFinalHodLabel, MAX_SESSION_HOD_LINES)
-        if showSessionLOD and not na(secondSessionStartBar) and not na(secondSessionLastBar) and not na(secondSessionLow)
-            line secondFinalLodLine = f_createHorizontalLine(secondSessionStartBar, secondSessionLastBar, secondSessionLow, sessionLodColor, sessionLevelsWidth)
-            label secondFinalLodLabel = f_createMidLabel(secondSessionStartBar, secondSessionLastBar, secondSessionLow, "L", sessionLodColor)
+        if showSessionLOD and not na(secondSessionStartTime) and not na(secondSessionLastTime) and not na(secondSessionLow)
+            line secondFinalLodLine = f_createHorizontalLine(secondSessionStartTime, secondSessionLastTime, secondSessionLow, sessionLodColor, sessionLevelsWidth)
+            label secondFinalLodLabel = f_createMidLabel(secondSessionStartTime, secondSessionLastTime, secondSessionLow, "L", sessionLodColor)
             f_pushLimitedLine(sessionLodHistoryLines, secondFinalLodLine, MAX_SESSION_LOD_LINES)
             f_pushLimitedLabel(sessionLodHistoryLabels, secondFinalLodLabel, MAX_SESSION_LOD_LINES)
     secondSessionTrackingActive := false
-    secondSessionStartBar := na
-    secondSessionLastBar := na
+    secondSessionStartTime := na
+    secondSessionLastTime := na
     secondSessionHigh := na
     secondSessionLow := na
 
 if thirdSessionStarted
     thirdSessionTrackingActive := true
-    thirdSessionStartBar := bar_index
-    thirdSessionLastBar := na
+    thirdSessionStartTime := time
+    thirdSessionLastTime := na
     thirdSessionHigh := na
     thirdSessionLow := na
     if thirdSessionOwnsBar
-        thirdSessionLastBar := bar_index
+        thirdSessionLastTime := time
         thirdSessionHigh := high
         thirdSessionLow := low
 else if thirdSessionTrackingActive and thirdSessionOwnsBar
-    thirdSessionLastBar := bar_index
+    thirdSessionLastTime := time
     thirdSessionHigh := na(thirdSessionHigh) ? high : math.max(thirdSessionHigh, high)
     thirdSessionLow := na(thirdSessionLow) ? low : math.min(thirdSessionLow, low)
 
 if thirdSessionTrackingActive and thirdSessionOwnsBar and thirdSessionShouldDisplay and showSessionHOD
-    thirdSessionHodLine := f_upsertHorizontalLine(thirdSessionHodLine, thirdSessionStartBar, thirdSessionLastBar, thirdSessionHigh, sessionHodColor, sessionLevelsWidth)
-    thirdSessionHodLabel := f_upsertMidLabel(thirdSessionHodLabel, thirdSessionStartBar, thirdSessionLastBar, thirdSessionHigh, "H", sessionHodColor)
+    thirdSessionHodLine := f_upsertHorizontalLine(thirdSessionHodLine, thirdSessionStartTime, thirdSessionLastTime, thirdSessionHigh, sessionHodColor, sessionLevelsWidth)
+    thirdSessionHodLabel := f_upsertMidLabel(thirdSessionHodLabel, thirdSessionStartTime, thirdSessionLastTime, thirdSessionHigh, "H", sessionHodColor)
 else
     thirdSessionHodLine := f_deleteLine(thirdSessionHodLine)
     thirdSessionHodLabel := f_deleteLabel(thirdSessionHodLabel)
 
 if thirdSessionTrackingActive and thirdSessionOwnsBar and thirdSessionShouldDisplay and showSessionLOD
-    thirdSessionLodLine := f_upsertHorizontalLine(thirdSessionLodLine, thirdSessionStartBar, thirdSessionLastBar, thirdSessionLow, sessionLodColor, sessionLevelsWidth)
-    thirdSessionLodLabel := f_upsertMidLabel(thirdSessionLodLabel, thirdSessionStartBar, thirdSessionLastBar, thirdSessionLow, "L", sessionLodColor)
+    thirdSessionLodLine := f_upsertHorizontalLine(thirdSessionLodLine, thirdSessionStartTime, thirdSessionLastTime, thirdSessionLow, sessionLodColor, sessionLevelsWidth)
+    thirdSessionLodLabel := f_upsertMidLabel(thirdSessionLodLabel, thirdSessionStartTime, thirdSessionLastTime, thirdSessionLow, "L", sessionLodColor)
 else
     thirdSessionLodLine := f_deleteLine(thirdSessionLodLine)
     thirdSessionLodLabel := f_deleteLabel(thirdSessionLodLabel)
 
 if thirdSessionShouldFinalize
     if sessionLevelsVisible and showAllSessionLevels
-        if showSessionHOD and not na(thirdSessionStartBar) and not na(thirdSessionLastBar) and not na(thirdSessionHigh)
-            line thirdFinalHodLine = f_createHorizontalLine(thirdSessionStartBar, thirdSessionLastBar, thirdSessionHigh, sessionHodColor, sessionLevelsWidth)
-            label thirdFinalHodLabel = f_createMidLabel(thirdSessionStartBar, thirdSessionLastBar, thirdSessionHigh, "H", sessionHodColor)
+        if showSessionHOD and not na(thirdSessionStartTime) and not na(thirdSessionLastTime) and not na(thirdSessionHigh)
+            line thirdFinalHodLine = f_createHorizontalLine(thirdSessionStartTime, thirdSessionLastTime, thirdSessionHigh, sessionHodColor, sessionLevelsWidth)
+            label thirdFinalHodLabel = f_createMidLabel(thirdSessionStartTime, thirdSessionLastTime, thirdSessionHigh, "H", sessionHodColor)
             f_pushLimitedLine(sessionHodHistoryLines, thirdFinalHodLine, MAX_SESSION_HOD_LINES)
             f_pushLimitedLabel(sessionHodHistoryLabels, thirdFinalHodLabel, MAX_SESSION_HOD_LINES)
-        if showSessionLOD and not na(thirdSessionStartBar) and not na(thirdSessionLastBar) and not na(thirdSessionLow)
-            line thirdFinalLodLine = f_createHorizontalLine(thirdSessionStartBar, thirdSessionLastBar, thirdSessionLow, sessionLodColor, sessionLevelsWidth)
-            label thirdFinalLodLabel = f_createMidLabel(thirdSessionStartBar, thirdSessionLastBar, thirdSessionLow, "L", sessionLodColor)
+        if showSessionLOD and not na(thirdSessionStartTime) and not na(thirdSessionLastTime) and not na(thirdSessionLow)
+            line thirdFinalLodLine = f_createHorizontalLine(thirdSessionStartTime, thirdSessionLastTime, thirdSessionLow, sessionLodColor, sessionLevelsWidth)
+            label thirdFinalLodLabel = f_createMidLabel(thirdSessionStartTime, thirdSessionLastTime, thirdSessionLow, "L", sessionLodColor)
             f_pushLimitedLine(sessionLodHistoryLines, thirdFinalLodLine, MAX_SESSION_LOD_LINES)
             f_pushLimitedLabel(sessionLodHistoryLabels, thirdFinalLodLabel, MAX_SESSION_LOD_LINES)
     thirdSessionTrackingActive := false
-    thirdSessionStartBar := na
-    thirdSessionLastBar := na
+    thirdSessionStartTime := na
+    thirdSessionLastTime := na
     thirdSessionHigh := na
     thirdSessionLow := na
 

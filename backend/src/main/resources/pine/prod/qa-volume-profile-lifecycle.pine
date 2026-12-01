@@ -26,6 +26,22 @@ type FlowZone
     int born
     int state = 0 // 0 fresh, 1 tested, 2 invalidated, 3 expired
     box drawing = na
+    label tag = na
+    int rows = 0
+    float share = na
+    string evidence = ""
+    int lastSeen = na
+    int repeats = 0
+
+type AuctionPhase
+    int direction
+    int born
+    float bottom
+    float top
+    box drawing = na
+    label tag = na
+    bool active = true
+    string evidence = ""
 
 type IctCandidate
     int direction = 0
@@ -77,6 +93,49 @@ equal_pool_valid(float first, float second, float excursion, float tolerance, in
     not na(first) and not na(second) and separation >= minimumSeparation and separation <= maximumSeparation and math.abs(first - second) <= tolerance and (side > 0 ? excursion <= math.max(first, second) : excursion >= math.min(first, second))
 local_location_ok(int direction, float entry, float sweepExtreme, float structure) =>
     not na(entry) and not na(sweepExtreme) and not na(structure) and (direction > 0 ? structure > sweepExtreme and entry >= sweepExtreme and entry <= math.avg(sweepExtreme, structure) : structure < sweepExtreme and entry <= sweepExtreme and entry >= math.avg(sweepExtreme, structure))
+classified_flow_valid(float buys, float sells, float total, float delta) =>
+    bool valid = false
+    if not na(buys) and not na(sells) and not na(total) and not na(delta) and buys >= 0 and sells >= 0 and total > 0
+        float tolerance = math.max(0.000001, total * 0.000001)
+        valid := math.abs(buys + sells - total) <= tolerance and math.abs(buys - sells - delta) <= tolerance
+    valid
+pressure_grade(float delta, bool nativeReady, bool confirmed, float rvol, float minimumRvol, float neutral, float directional, float strong) =>
+    int grade = 0
+    if nativeReady and confirmed and not na(delta) and delta != 0 and math.abs(delta) >= neutral
+        int side = delta > 0 ? 1 : -1
+        bool participation = not na(rvol) and rvol >= minimumRvol
+        grade := side * (participation and math.abs(delta) >= math.max(neutral, directional) ? (math.abs(delta) >= strong ? 3 : 2) : 1)
+    grade
+pressure_transparency(int grade, int strong, int directional, int weak, int neutral) =>
+    math.abs(grade) == 3 ? strong : math.abs(grade) == 2 ? directional : math.abs(grade) == 1 ? weak : neutral
+candle_overlay_enabled(bool enabled, string encoding) =>
+    enabled and encoding != "Original layout"
+imbalance_nearby(int side, float bottom, float top, int priorSide, float priorBottom, float priorTop, int age, int window, float allowedGap) =>
+    float smallerSpan = math.min(top - bottom, priorTop - priorBottom)
+    float overlap = math.max(0, math.min(top, priorTop) - math.max(bottom, priorBottom))
+    float gap = math.max(0, math.max(bottom, priorBottom) - math.min(top, priorTop))
+    side == priorSide and age >= 0 and age <= window and smallerSpan > 0 and (overlap >= smallerSpan * 0.5 or gap <= allowedGap)
+imbalance_lifecycle(int state, int side, float bottom, float top, int born, int atBar, float barHigh, float barLow, float barClose, bool reset, bool inSession, int expiry) =>
+    int nextState = state
+    if state < 2
+        if reset or not inSession or atBar - born > expiry
+            nextState := 3
+        else if side > 0 ? barClose < bottom : barClose > top
+            nextState := 2
+        else if atBar > born and barHigh >= bottom and barLow <= top
+            nextState := 1
+    nextState
+phase_evidence(bool valid, float widthAtr, float efficiency, float rvol, int lowAbsorptions, int highAbsorptions, float positionInRange, float maxWidth, float maxEfficiency, int minimumAbsorptions) =>
+    int direction = 0
+    if valid and not na(widthAtr) and not na(efficiency) and not na(rvol) and widthAtr > 0 and widthAtr <= maxWidth and efficiency <= maxEfficiency and rvol >= 1
+        if lowAbsorptions >= minimumAbsorptions and highAbsorptions == 0 and positionInRange >= 0.5
+            direction := 1
+        else if highAbsorptions >= minimumAbsorptions and lowAbsorptions == 0 and positionInRange <= 0.5
+            direction := -1
+    direction
+phase_end(bool dataReady, bool sessionReset, int age, int maximumAge, float lastClose, float bottom, float top) =>
+    // A missing-data or session gap cannot manufacture a directional breakout.
+    sessionReset or age > maximumAge ? 3 : not dataReady ? 4 : lastClose > top ? 1 : lastClose < bottom ? -1 : 0
 update_ict_candidate(IctCandidate candidate, int atBar, float barOpen, float barHigh, float barLow, float barClose, float previousClose, float barDeltaPercent, bool newSession, bool inSession, bool dataAvailable, string executionMode, int expiryBars, int zoneExpiryBars, bool requireImbalance, bool requireRoom, float minimumR, float reactionDelta) =>
     bool qualified = false
     // Manage the existing candidate before considering another. Failed filters
@@ -208,6 +267,66 @@ if barstate.isfirst
     if not local_location_ok(-1, 106, 110, 98) or local_location_ok(-1, 103, 110, 98)
         runtime.error("FAIL: local short premium")
     passed += 1
+    if not (not candle_overlay_enabled(true, "Original layout") and candle_overlay_enabled(true, "Pressure body"))
+        runtime.error("FAIL: original layout disables candle overlay")
+    passed += 1
+    if not (pressure_transparency(1, 0, 10, 35, 55) == 35 and pressure_transparency(-3, 0, 10, 35, 55) == 0)
+        runtime.error("FAIL: editable opacity by grade")
+    passed += 1
+    if not (imbalance_nearby(1, 101, 105, 1, 100, 104, 1, 10, 0))
+        runtime.error("FAIL: nearby same-side repeat")
+    passed += 1
+    if not (not imbalance_nearby(1, 101, 105, -1, 100, 104, 1, 10, 0))
+        runtime.error("FAIL: opposing stack preserved")
+    passed += 1
+    if not (not imbalance_nearby(1, 120, 124, 1, 100, 104, 1, 10, 1))
+        runtime.error("FAIL: distinct price stack preserved")
+    passed += 1
+    if not (not imbalance_nearby(1, 101, 105, 1, 100, 104, 11, 10, 0))
+        runtime.error("FAIL: repeat age boundary")
+    passed += 1
+    if not (imbalance_lifecycle(0, 1, 100, 104, 10, 10, 104, 100, 102, false, true, 60) == 0 and imbalance_lifecycle(0, 1, 100, 104, 10, 11, 104, 100, 102, false, true, 60) == 1)
+        runtime.error("FAIL: imbalance no creation-bar test")
+    passed += 1
+    if not (imbalance_lifecycle(0, 1, 100, 104, 10, 11, 104, 99, 99, false, true, 60) == 2 and imbalance_lifecycle(0, 1, 100, 104, 10, 71, 108, 105, 106, false, true, 60) == 3)
+        runtime.error("FAIL: imbalance invalidation and expiry")
+    passed += 1
+    if not (classified_flow_valid(80, 20, 100, 60) and not classified_flow_valid(80, 20, 100, -60))
+        runtime.error("FAIL: flow totals and delta sign")
+    passed += 1
+    if not (not classified_flow_valid(0, 0, 0, 0) and not classified_flow_valid(na, 20, 100, 60))
+        runtime.error("FAIL: missing and zero volume")
+    passed += 1
+    if not (pressure_grade(60, true, true, 2, 1.6, 5, 15, 45) == 3 and pressure_grade(-60, true, true, 2, 1.6, 5, 15, 45) == -3)
+        runtime.error("FAIL: pressure hue symmetry")
+    passed += 1
+    if not (pressure_grade(60, false, true, 2, 1.6, 5, 15, 45) == 0 and pressure_grade(60, true, false, 2, 1.6, 5, 15, 45) == 0)
+        runtime.error("FAIL: fallback and open candle are neutral")
+    passed += 1
+    if not (pressure_grade(60, true, true, 1, 1.6, 5, 15, 45) == 1 and pressure_grade(60, true, true, na, 1.6, 5, 15, 45) == 1)
+        runtime.error("FAIL: participation required for strong colour")
+    passed += 1
+    if not (pressure_grade(0, true, true, 2, 1.6, 0, 15, 45) == 0)
+        runtime.error("FAIL: zero delta never sells")
+    passed += 1
+    if not (phase_evidence(true, 2.5, 0.2, 1.2, 2, 0, 0.6, 3, 0.3, 2) == 1)
+        runtime.error("FAIL: possible accumulation")
+    passed += 1
+    if not (phase_evidence(true, 2.5, 0.2, 1.2, 0, 2, 0.4, 3, 0.3, 2) == -1)
+        runtime.error("FAIL: possible distribution")
+    passed += 1
+    if not (phase_evidence(true, 2.5, 0.2, 1.2, 2, 2, 0.6, 3, 0.3, 2) == 0)
+        runtime.error("FAIL: opposing absorption is ambiguous")
+    passed += 1
+    if not (phase_evidence(false, 2.5, 0.2, 1.2, 2, 0, 0.6, 3, 0.3, 2) == 0)
+        runtime.error("FAIL: missing phase coverage")
+    passed += 1
+    if not (phase_end(true, false, 10, 60, 110, 100, 110) == 0 and phase_end(true, false, 10, 60, 111, 100, 110) == 1)
+        runtime.error("FAIL: close beyond frozen range")
+    passed += 1
+    if not (phase_end(false, false, 10, 60, 111, 100, 110) == 4 and phase_end(true, true, 10, 60, 111, 100, 110) == 3)
+        runtime.error("FAIL: gap never manufactures breakout")
+    passed += 1
 var table result = table.new(position.top_right, 1, 1)
 if barstate.islast
-    table.cell(result, 0, 0, "PASS · " + str.tostring(passed) + " lifecycle / liquidity checks", bgcolor=color.green, text_color=color.white)
+    table.cell(result, 0, 0, "PASS · " + str.tostring(passed) + " lifecycle / liquidity / pressure / phase checks", bgcolor=color.green, text_color=color.white)

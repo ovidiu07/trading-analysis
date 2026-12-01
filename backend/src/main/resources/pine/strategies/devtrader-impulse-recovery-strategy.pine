@@ -1,0 +1,1401 @@
+// This Pine Script® code is subject to the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © DevTrader
+//@version=6
+strategy("DevTrader · Impulse Recovery Strategy V1.0", "DT Impulse", overlay = true,
+     initial_capital = 10000, currency = currency.USD, pyramiding = 0,
+     default_qty_type = strategy.fixed, default_qty_value = 100,
+     calc_on_every_tick = false, calc_on_order_fills = true, process_orders_on_close = false,
+     use_bar_magnifier = true, margin_long = 10, margin_short = 10,
+     max_lines_count = 500, max_boxes_count = 500, max_labels_count = 500, max_bars_back = 1000)
+
+const string GENERAL = "General Settings"
+const string LONG = "LONG only"
+const string SHORT = "SHORT only"
+const string MODEL_A = "A · Impulse"
+const string MODEL_B = "B · Impulse + Retracement + Recovery"
+const string MODEL_C = "C · Impulse + Retracement"
+bool enabled = input.bool(true, "Enable Strategy", group = GENERAL)
+string direction = input.string("Both", "Trade Direction", [LONG, SHORT, "Both"], group = GENERAL)
+string model = input.string(MODEL_B, "Entry Model", [MODEL_A, MODEL_B, MODEL_C], group = GENERAL)
+
+const string SESSIONS = "Trading Sessions & Windows"
+bool windowsEnabled = input.bool(true, "Enable Trading Windows", group = SESSIONS)
+string windowZone = input.string("Europe/Bucharest", "Trading Window Timezone", group = SESSIONS)
+bool useWindow1 = input.bool(true, "Window 1", inline = "w1", group = SESSIONS)
+string window1 = input.session("0945-1530", "", inline = "w1", group = SESSIONS)
+bool useWindow2 = input.bool(false, "Window 2", inline = "w2", group = SESSIONS)
+string window2 = input.session("0300-0500", "", inline = "w2", group = SESSIONS)
+bool useWindow3 = input.bool(false, "Window 3", inline = "w3", group = SESSIONS)
+string window3 = input.session("0700-0900", "", inline = "w3", group = SESSIONS)
+bool useWindow4 = input.bool(false, "Window 4", inline = "w4", group = SESSIONS)
+string window4 = input.session("1000-1200", "", inline = "w4", group = SESSIONS)
+bool useWindow5 = input.bool(false, "Window 5", inline = "w5", group = SESSIONS)
+string window5 = input.session("1300-1400", "", inline = "w5", group = SESSIONS)
+bool useWindow6 = input.bool(false, "Window 6", inline = "w6", group = SESSIONS)
+string window6 = input.session("1400-1530", "", inline = "w6", group = SESSIONS)
+bool monday = input.bool(true, "Mon", inline = "days", group = SESSIONS)
+bool tuesday = input.bool(true, "Tue", inline = "days", group = SESSIONS)
+bool wednesday = input.bool(true, "Wed", inline = "days", group = SESSIONS)
+bool thursday = input.bool(true, "Thu", inline = "days", group = SESSIONS)
+bool friday = input.bool(true, "Fri", inline = "days", group = SESSIONS)
+bool saturday = input.bool(false, "Sat", inline = "days", group = SESSIONS)
+bool sunday = input.bool(false, "Sun", inline = "days", group = SESSIONS)
+bool detectOutside = input.bool(false, "Detect Impulses Outside Trading Windows", group = SESSIONS)
+bool cancelAtWindowEnd = input.bool(true, "Cancel Active Setup When Window Ends", group = SESSIONS)
+bool requireWindow = input.bool(true, "Require Entry Inside Trading Window", group = SESSIONS)
+bool closeAtWindowEnd = input.bool(false, "Close Position at Window End", group = SESSIONS)
+bool dailyClose = input.bool(false, "Enable Mandatory Daily Close", group = SESSIONS)
+int closeHour = input.int(15, "Mandatory Close Hour", minval = 0, maxval = 23, inline = "cut", group = SESSIONS)
+int closeMinute = input.int(55, "Minute", minval = 0, maxval = 59, inline = "cut", group = SESSIONS)
+string closeZone = input.string("America/New_York", "Mandatory Close Timezone", group = SESSIONS)
+
+const string VOLATILITY = "Volatility — ATR"
+int atrLength = input.int(14, "ATR Length", minval = 1, group = VOLATILITY)
+string atrSmoothing = input.string("RMA", "ATR Smoothing", ["RMA", "SMA", "EMA", "WMA"], group = VOLATILITY)
+string atrTimeframe = input.timeframe("", "ATR Timeframe (blank = chart)", group = VOLATILITY)
+
+const string IMPULSE = "Impulse Detection"
+int impulseLength = input.int(3, "Impulse Lookback", minval = 1, maxval = 500, group = IMPULSE)
+float minImpulse = input.float(1.5, "Minimum Impulse / ATR", minval = 0.01, step = 0.05, group = IMPULSE)
+bool useMaxImpulse = input.bool(false, "Enable Maximum Impulse Size", group = IMPULSE)
+float maxImpulse = input.float(4.0, "Maximum Impulse / ATR", minval = 0.01, step = 0.05, group = IMPULSE)
+bool useImpulseCandles = input.bool(false, "Require Directional Candles", group = IMPULSE)
+int minImpulseCandles = input.int(2, "Minimum Directional Candles", minval = 1, maxval = 500, group = IMPULSE)
+
+const string EFFICIENCY = "Directional Efficiency"
+bool useEfficiency = input.bool(true, "Enable Efficiency Filter", group = EFFICIENCY)
+float minEfficiency = input.float(0.70, "Minimum Efficiency", minval = 0, maxval = 1, step = 0.01, group = EFFICIENCY)
+bool useImpulseLookback = input.bool(true, "Use Impulse Lookback", group = EFFICIENCY)
+int efficiencyLength = input.int(3, "Independent Efficiency Lookback", minval = 1, maxval = 500, group = EFFICIENCY)
+
+const string RETRACEMENT = "Retracement Settings"
+float minRetrace = input.float(20, "Minimum Retracement (%)", minval = 0, maxval = 100, group = RETRACEMENT)
+float maxRetrace = input.float(60, "Maximum Retracement (%)", minval = 0, maxval = 100, group = RETRACEMENT)
+string retraceMode = input.string("Close", "Retracement Measurement", ["Close", "Wick"], group = RETRACEMENT)
+int retraceCandles = input.int(1, "Minimum Consecutive Retracement Candles", minval = 1, maxval = 500, group = RETRACEMENT)
+int maxSetupBars = input.int(5, "Maximum Setup Duration (Candles)", minval = 1, maxval = 500, group = RETRACEMENT)
+
+const string INVALIDATION = "Setup Invalidation"
+bool invalidateDepth = input.bool(true, "Cancel if Maximum Retracement Exceeded", group = INVALIDATION)
+bool invalidateEndpoint = input.bool(true, "Cancel if Endpoint Exceeded Before Retracement", group = INVALIDATION)
+bool expireSetup = input.bool(true, "Expire When Maximum Setup Duration Exceeded", group = INVALIDATION)
+bool invalidateOpposite = input.bool(true, "Cancel on Opposite Qualifying Impulse", group = INVALIDATION)
+bool invalidateOrigin = input.bool(true, "Cancel if Close Crosses Impulse Starting Price", group = INVALIDATION)
+
+const string RECOVERY = "Recovery Confirmation"
+const string PREVIOUS = "Previous Candle Breakout"
+const string CANDLE = "Directional Candle Only"
+const string ZONE = "Retracement Zone Breakout"
+const string ENDPOINT = "Impulse Endpoint Breakout"
+string recoveryMode = input.string(CANDLE, "Recovery Mode", [PREVIOUS, CANDLE, ZONE, ENDPOINT], group = RECOVERY)
+int breakoutLength = input.int(1, "Breakout Lookback", minval = 1, maxval = 500, group = RECOVERY)
+bool directionalRecovery = input.bool(true, "Require Directional Recovery Candle", group = RECOVERY)
+bool useBody = input.bool(false, "Require Minimum Body / Range", group = RECOVERY)
+float minBody = input.float(60, "Minimum Body / Range (%)", minval = 0, maxval = 100, group = RECOVERY)
+bool useRecoveryAtr = input.bool(false, "Require Minimum Recovery Range / ATR", group = RECOVERY)
+float recoveryAtr = input.float(0.80, "Minimum Recovery Range / ATR", minval = 0.01, step = 0.05, group = RECOVERY)
+bool useCloseLocation = input.bool(false, "Require Strong Closing Location", group = RECOVERY)
+float closeLocation = input.float(75, "Closing Location Threshold (%)", minval = 0, maxval = 100, group = RECOVERY)
+
+const string EXECUTION = "Entry Execution"
+const string MARKET = "Market · Next Candle Open"
+const string LIMIT = "Limit · Signal Candle Retracement"
+string execution = input.string(MARKET, "Entry Execution", [MARKET, LIMIT], group = EXECUTION)
+float limitRetracement = input.float(25, "Limit Retracement (%)", minval = 0, maxval = 100, group = EXECUTION)
+int limitBars = input.int(3, "Limit Expiration (Candles)", minval = 1, maxval = 500, group = EXECUTION)
+bool cancelLimitInvalid = input.bool(true, "Cancel Limit on Setup Invalidation", group = EXECUTION)
+bool cancelLimitWindow = input.bool(true, "Cancel Limit at Window End", group = EXECUTION)
+
+const string STOP = "Stop Loss"
+const string ATR = "ATR"
+const string POINTS = "Fixed Points"
+const string TICKS = "Fixed Ticks"
+const string IMPULSE_STOP = "Impulse Retracement"
+string stopMode = input.string(POINTS, "Stop Mode", [ATR, POINTS, TICKS, IMPULSE_STOP], group = STOP)
+float atrStopMultiple = input.float(1.0, "ATR Stop Multiplier", minval = 0.01, step = 0.05, group = STOP)
+string stopAtrReference = input.string("Frozen Impulse ATR", "ATR Reference", ["Frozen Impulse ATR", "Entry Signal ATR"], group = STOP)
+float stopPoints = input.float(25.50, "Fixed Stop Points", minval = 0.000001, group = STOP)
+int stopTicks = input.int(102, "Fixed Stop Ticks", minval = 1, group = STOP)
+float stopRetracement = input.float(70, "Stop Retracement (%)", minval = 0, maxval = 100, group = STOP)
+int stopBuffer = input.int(0, "Additional Stop Buffer (Ticks)", minval = 0, group = STOP)
+bool useMinStop = input.bool(false, "Enable Minimum Stop Distance", group = STOP)
+int minStopTicks = input.int(20, "Minimum Stop (Ticks)", minval = 1, group = STOP)
+bool useMaxStop = input.bool(false, "Enable Maximum Stop Distance", group = STOP)
+int maxStopTicks = input.int(200, "Maximum Stop (Ticks)", minval = 1, group = STOP)
+
+const string TARGET = "Take Profit & Risk-to-Reward"
+const string RR = "Risk-to-Reward"
+string targetMode = input.string(RR, "Take-Profit Mode", [RR, POINTS, TICKS, ATR], group = TARGET)
+float rewardRisk = input.float(1.6, "Reward per 1R", minval = 0.01, step = 0.05, group = TARGET)
+float targetPoints = input.float(38.25, "Fixed Target Points", minval = 0.000001, group = TARGET)
+int targetTicks = input.int(153, "Fixed Target Ticks", minval = 1, group = TARGET)
+float atrTargetMultiple = input.float(1.5, "ATR Target Multiplier", minval = 0.01, step = 0.05, group = TARGET)
+
+const string SIZING = "Position Sizing"
+const string FIXED = "Fixed Contracts"
+const string MONEY = "Fixed Monetary Risk"
+const string BALANCE = "% of Reference Balance"
+const string EQUITY = "% of Strategy Equity"
+string sizingMode = input.string(MONEY, "Sizing Mode", [FIXED, MONEY, BALANCE, EQUITY], group = SIZING)
+int fixedContracts = input.int(1, "Fixed Contracts", minval = 1, group = SIZING)
+float moneyRisk = input.float(100, "Fixed Monetary Risk ($)", minval = 0.01, group = SIZING)
+float referenceBalance = input.float(10000, "Reference Account Balance ($)", minval = 0.01, group = SIZING)
+float riskPercent = input.float(1.0, "Risk Percentage (%)", minval = 0.01, maxval = 100, group = SIZING)
+int maximumContracts = input.int(10, "Maximum Contracts", minval = 1, group = SIZING)
+int minimumContracts = input.int(1, "Minimum Contracts", minval = 1, group = SIZING)
+bool useCosts = input.bool(false, "Include Estimated Costs in Sizing", group = SIZING)
+float roundTripCost = input.float(2.0, "Estimated Round-Trip Cost per Contract ($)", minval = 0, group = SIZING)
+
+const string TIME_EXIT = "Time-Based Exit"
+bool useTimeExit = input.bool(true, "Enable Time-Based Exit", group = TIME_EXIT)
+string timeMeasurement = input.string("Minutes", "Time Exit Measurement", ["Minutes", "Completed Candles"], group = TIME_EXIT)
+int durationMinutes = input.int(60, "Maximum Trade Duration (Minutes)", minval = 1, group = TIME_EXIT)
+int durationBars = input.int(12, "Maximum Completed Trade Candles", minval = 1, group = TIME_EXIT)
+
+const string MANAGEMENT = "Optional Trade Management"
+bool useBreakEven = input.bool(true, "Enable Break-Even", group = MANAGEMENT)
+float breakEvenR = input.float(1.2, "Break-Even Activation (R)", minval = 0.01, step = 0.05, group = MANAGEMENT)
+int breakEvenOffset = input.int(0, "Break-Even Offset (Ticks)", minval = 0, group = MANAGEMENT)
+bool useTrail = input.bool(false, "Enable Trailing Stop", group = MANAGEMENT)
+float trailR = input.float(1.0, "Trailing Activation (R)", minval = 0.01, step = 0.05, group = MANAGEMENT)
+float trailAtr = input.float(1.0, "Trailing Distance (ATR)", minval = 0.01, step = 0.05, group = MANAGEMENT)
+
+const string DAILY = "Daily Trading Limits"
+string tradingDayZone = input.string("Europe/Bucharest", "Trading-Day Timezone", group = DAILY)
+bool useTotalLimit = input.bool(true, "Maximum Total Trades", inline = "dt", group = DAILY)
+int totalLimit = input.int(2, "", minval = 1, inline = "dt", group = DAILY)
+bool useLongLimit = input.bool(false, "Maximum LONG Trades", inline = "dl", group = DAILY)
+int longLimit = input.int(2, "", minval = 1, inline = "dl", group = DAILY)
+bool useShortLimit = input.bool(false, "Maximum SHORT Trades", inline = "ds", group = DAILY)
+int shortLimit = input.int(2, "", minval = 1, inline = "ds", group = DAILY)
+bool useWinLimit = input.bool(true, "Stop After Winning Trades", inline = "dw", group = DAILY)
+int winLimit = input.int(2, "", minval = 1, inline = "dw", group = DAILY)
+bool useLossLimit = input.bool(false, "Stop After Losing Trades", inline = "dll", group = DAILY)
+int lossLimit = input.int(1, "", minval = 1, inline = "dll", group = DAILY)
+bool useStreakLimit = input.bool(false, "Maximum Consecutive Losses", inline = "dc", group = DAILY)
+int streakLimit = input.int(2, "", minval = 1, inline = "dc", group = DAILY)
+bool useMoneyLoss = input.bool(true, "Maximum Realized Loss ($)", inline = "dml", group = DAILY)
+float moneyLoss = input.float(100, "", minval = 0.01, inline = "dml", group = DAILY)
+bool useMoneyProfit = input.bool(false, "Maximum Realized Profit ($)", inline = "dmp", group = DAILY)
+float moneyProfit = input.float(300, "", minval = 0.01, inline = "dmp", group = DAILY)
+bool useCooldown = input.bool(false, "Cooldown After Exit (Candles)", inline = "dcd", group = DAILY)
+int cooldownBars = input.int(3, "", minval = 1, inline = "dcd", group = DAILY)
+
+const string IMPULSE_STAGE = "Impulse"
+const string SIGNAL_STAGE = "Entry Signal"
+const string BOTH_STAGES = "Both Stages"
+const string EMA_FILTER = "Optional EMA Direction"
+bool useEma = input.bool(false, "Enable EMA Filter", group = EMA_FILTER)
+int emaLength = input.int(5, "EMA Length", minval = 1, group = EMA_FILTER)
+string emaTimeframe = input.timeframe("60", "EMA Timeframe (blank = chart)", group = EMA_FILTER)
+string emaSource = input.string("Close", "EMA Source", ["Open", "High", "Low", "Close", "HL2", "HLC3", "OHLC4", "HLCC4"], group = EMA_FILTER)
+bool useEmaSlope = input.bool(false, "Require EMA Slope Alignment", group = EMA_FILTER)
+int emaSlopeBars = input.int(1, "EMA Slope Lookback", minval = 1, maxval = 500, group = EMA_FILTER)
+string emaStage = input.string(SIGNAL_STAGE, "EMA Evaluation Stage", [IMPULSE_STAGE, SIGNAL_STAGE, BOTH_STAGES], group = EMA_FILTER)
+bool showEma = input.bool(false, "Show EMA", group = EMA_FILTER)
+
+const string BANDS = "Optional EMA Directional Bands"
+const string PERCENT = "Percentage"
+bool useBands = input.bool(false, "Enable Directional Bands", group = BANDS)
+string bandMode = input.string(PERCENT, "Band Calculation", [PERCENT, ATR, POINTS], group = BANDS)
+float bandPercent = input.float(0.05, "Band Distance (%)", minval = 0, step = 0.01, group = BANDS)
+float bandAtr = input.float(0.5, "ATR Band Multiplier", minval = 0, step = 0.05, group = BANDS)
+float bandPoints = input.float(15, "Band Distance (Points)", minval = 0, group = BANDS)
+bool showBands = input.bool(false, "Show Bands", group = BANDS)
+
+const string VOLUME = "Optional Relative Volume"
+bool useVolume = input.bool(false, "Enable Relative Volume Filter", group = VOLUME)
+int volumeLength = input.int(20, "Volume Baseline Length", minval = 1, maxval = 500, group = VOLUME)
+float minRvol = input.float(1.5, "Minimum Relative Volume", minval = 0, step = 0.05, group = VOLUME)
+string volumeStage = input.string(IMPULSE_STAGE, "Volume Evaluation Stage", [IMPULSE_STAGE, SIGNAL_STAGE, BOTH_STAGES], group = VOLUME)
+
+const string VWAP = "Optional VWAP"
+bool useVwap = input.bool(false, "Enable VWAP Filter", group = VWAP)
+string vwapSource = input.string("HLC3", "VWAP Source", ["Open", "High", "Low", "Close", "HL2", "HLC3", "OHLC4", "HLCC4"], group = VWAP)
+string vwapAnchor = input.string("Daily", "VWAP Anchor", ["Daily", "New York Regular Session"], group = VWAP)
+bool showVwap = input.bool(false, "Show VWAP", group = VWAP)
+
+const string VISUALS = "Chart Visuals"
+bool showEndpoints = input.bool(true, "Show Impulse Start / End", group = VISUALS)
+bool showImpulseMarker = input.bool(true, "Show Impulse Direction Marker", group = VISUALS)
+bool showImpulseLine = input.bool(true, "Show Impulse Connecting Line", group = VISUALS)
+bool showZone = input.bool(true, "Show Retracement Zone", group = VISUALS)
+bool showZoneLevels = input.bool(false, "Show Retracement Percentage Levels", group = VISUALS)
+bool showRecovery = input.bool(true, "Show Recovery Marker", group = VISUALS)
+bool showFill = input.bool(true, "Show Simulated Fill Marker", group = VISUALS)
+bool showEntry = input.bool(true, "Show Entry Line", group = VISUALS)
+bool showStop = input.bool(true, "Show SL Line", group = VISUALS)
+bool showTarget = input.bool(true, "Show TP Line", group = VISUALS)
+bool showRiskBoxes = input.bool(true, "Show Risk / Reward Boxes", group = VISUALS)
+bool showCancelled = input.bool(false, "Keep Cancelled Setups", group = VISUALS)
+bool showExpired = input.bool(false, "Keep Expired Setups", group = VISUALS)
+bool showHistory = input.bool(true, "Show Historical Setups", group = VISUALS)
+int historyCount = input.int(30, "Maximum Historical Setups", minval = 1, maxval = 60, group = VISUALS)
+bool showWindows = input.bool(false, "Show Trading Window Backgrounds", group = VISUALS)
+bool showDebug = input.bool(false, "Show Debug Labels", group = VISUALS)
+color longColor = input.color(#57977d, "LONG / Upper Band", group = VISUALS)
+color shortColor = input.color(#b66c73, "SHORT / Lower Band", group = VISUALS)
+color entryColor = input.color(#7f9fd7, "Entry / Fill", group = VISUALS)
+color stopColor = input.color(#cf7075, "Stop / Risk", group = VISUALS)
+color targetColor = input.color(#60a98c, "Target / Reward", group = VISUALS)
+color emaColor = input.color(#e4bd70, "EMA", group = VISUALS)
+color vwapColor = input.color(#a693cb, "VWAP", group = VISUALS)
+color windowColor = input.color(#708fb8, "Trading Window", group = VISUALS)
+color diagnosticColor = input.color(#ad9c84, "Cancellation / Debug", group = VISUALS)
+int impulseWidth = input.int(2, "Impulse Line Width", minval = 1, maxval = 5, group = VISUALS)
+int levelWidth = input.int(1, "Level / Indicator Line Width", minval = 1, maxval = 5, group = VISUALS)
+string impulseStyle = input.string("Solid", "Impulse Line Style", ["Solid", "Dashed", "Dotted"], group = VISUALS)
+string levelStyle = input.string("Dashed", "Retracement Zone Line Style", ["Solid", "Dashed", "Dotted"], group = VISUALS)
+bool steppedFilters = input.bool(false, "Use Stepped EMA, Band and VWAP Lines", group = VISUALS)
+int lineTransparency = input.int(15, "Line Transparency", minval = 0, maxval = 100, group = VISUALS)
+int zoneTransparency = input.int(91, "Retracement Zone Transparency", minval = 0, maxval = 100, group = VISUALS)
+int riskTransparency = input.int(72, "Risk / Reward Transparency", minval = 0, maxval = 100, group = VISUALS)
+int windowTransparency = input.int(95, "Window Background Transparency", minval = 0, maxval = 100, group = VISUALS)
+int markerTransparency = input.int(15, "Marker Transparency", minval = 0, maxval = 100, group = VISUALS)
+string markerSize = input.string("Tiny", "Marker Size", ["Tiny", "Small", "Normal", "Large"], group = VISUALS)
+
+const string DASHBOARD = "Dashboard & Checklist"
+bool showDashboard = input.bool(false, "Show Dashboard", group = DASHBOARD)
+bool showChecklist = input.bool(true, "Show Condition Checklist", group = DASHBOARD)
+bool detailedDashboard = input.bool(false, "Detailed Dashboard / Research Counters", group = DASHBOARD)
+string dashboardPosition = input.string("Top Right", "Position", ["Top Right", "Top Left", "Bottom Right", "Bottom Left"], group = DASHBOARD)
+string dashboardSize = input.string("Small", "Text Size", ["Tiny", "Small", "Normal", "Large"], group = DASHBOARD)
+color dashboardBackground = input.color(#171d27, "Background", group = DASHBOARD)
+int dashboardTransparency = input.int(12, "Background Transparency", minval = 0, maxval = 100, group = DASHBOARD)
+color positiveColor = input.color(#80c4a4, "Positive", group = DASHBOARD)
+color negativeColor = input.color(#e68d92, "Negative", group = DASHBOARD)
+color neutralColor = input.color(#cad1dd, "Neutral", group = DASHBOARD)
+
+const string ALERTS = "Alerts & Automation"
+bool signalAlerts = input.bool(true, "Enable Setup Event Alerts", group = ALERTS)
+bool fillAlerts = input.bool(true, "Enable Strategy Order-Fill Messages", group = ALERTS)
+bool actualEntryAlerts = input.bool(false, "Enable Bracket Details on Simulated Entry Fill", group = ALERTS)
+
+bool showOrderPreview = input.bool(true, "Show Planned Position Before Fill", group = VISUALS)
+int positionProjectionBars = input.int(8, "Position Projection (Candles)", minval = 1, maxval = 50, group = VISUALS)
+color positionRewardColor = input.color(#2962ff, "Position Reward Zone", group = VISUALS)
+color positionRiskColor = input.color(#787b86, "Position Risk Zone", group = VISUALS)
+
+const int IDLE = 0
+const int IMPULSE_DETECTED = 1
+const int WAITING_FOR_RETRACEMENT = 2
+const int WAITING_FOR_RECOVERY = 3
+const int ORDER_PENDING = 4
+const int IN_TRADE = 5
+const int CANCELLED = 6
+const int EXPIRED = 7
+const string LONG_ORDER = "IR Long"
+const string SHORT_ORDER = "IR Short"
+const string BRACKET = "IR Bracket"
+const string NO_REASON = ""
+
+type Setup
+    varip int state = 0
+    varip int side = 0
+    varip string id = ""
+    varip int detectedBar = na
+    varip int detectedTime = na
+    varip int detectedOpen = na
+    varip int originTime = na
+    varip float origin = na
+    varip float endpoint = na
+    varip float movement = na
+    varip float atr = na
+    varip float efficiency = na
+    varip float shallow = na
+    varip float deep = na
+    varip float depth = na
+    varip int retraceRun = 0
+    varip int retracedBar = na
+    varip int recoveryTime = na
+    varip float recoveryPrice = na
+    varip int signalBar = na
+    varip int signalTime = na
+    varip int quantity = na
+    varip float plannedEntry = na
+    varip float estimatedRisk = na
+    varip float absoluteStop = na
+    varip int relativeStopTicks = na
+    varip int relativeTargetTicks = na
+    varip int terminalBar = na
+    varip int terminalTime = na
+    varip string reason = ""
+    varip string emaStatus = "WAIT"
+    varip string volumeStatus = "WAIT"
+    varip string bandStatus = "WAIT"
+    varip string vwapStatus = "WAIT"
+    varip string recoveryStatus = "WAIT"
+    varip string sizingStatus = "WAIT"
+
+type Trade
+    varip int side = 0
+    varip int entryBar = na
+    varip int entryTime = na
+    varip int exitTime = na
+    varip float entry = na
+    varip float initialStop = na
+    varip float stop = na
+    varip float target = na
+    varip float initialRisk = na
+    varip float actualMoneyRisk = na
+    varip float peak = na
+    varip float quantity = na
+    varip float realizedNet = 0.0
+    varip bool exitQueued = false
+    varip string exitReason = ""
+
+type Daily
+    varip int dateKey = na
+    varip int total = 0
+    varip int longs = 0
+    varip int shorts = 0
+    varip int wins = 0
+    varip int losses = 0
+    varip int streak = 0
+    varip int lastExitBar = na
+    varip float net = 0.0
+
+type Counts
+    varip int impulses = 0
+    varip int efficiencyRejected = 0
+    varip int retracements = 0
+    varip int depthInvalid = 0
+    varip int recoveries = 0
+    varip int expired = 0
+    varip int submitted = 0
+    varip int filled = 0
+    varip int orderCancelled = 0
+    varip int riskRejected = 0
+    varip int dailyBlocked = 0
+
+f_side(int side) => side == 1 ? "LONG" : side == -1 ? "SHORT" : "—"
+f_allowed(int side) => side == 1 ? direction != SHORT : side == -1 and direction != LONG
+f_entryId(int side) => side == 1 ? LONG_ORDER : SHORT_ORDER
+f_atStage(string stage, string requested) => stage == BOTH_STAGES or stage == requested
+
+f_dayAllowed(int weekday) =>
+    switch weekday
+        dayofweek.monday => monday
+        dayofweek.tuesday => tuesday
+        dayofweek.wednesday => wednesday
+        dayofweek.thursday => thursday
+        dayofweek.friday => friday
+        dayofweek.saturday => saturday
+        => sunday
+
+f_minuteOfDay(int stamp, string tz) =>
+    hour(stamp, tz) * 60 + minute(stamp, tz)
+
+f_dateKey(int stamp, string tz) =>
+    year(stamp, tz) * 10000 + month(stamp, tz) * 100 + dayofmonth(stamp, tz)
+
+f_clock(int stamp, string tz, int localMinute, int dayOffset = 0) =>
+    timestamp(tz, year(stamp, tz), month(stamp, tz), dayofmonth(stamp, tz) + dayOffset, int(localMinute / 60), localMinute % 60)
+
+f_sessionMinute(string session, int offset) =>
+    int(str.tonumber(str.substring(session, offset, offset + 2))) * 60 + int(str.tonumber(str.substring(session, offset + 2, offset + 4)))
+
+int w1Start = f_sessionMinute(window1, 0)
+int w1End = f_sessionMinute(window1, 5)
+int w2Start = f_sessionMinute(window2, 0)
+int w2End = f_sessionMinute(window2, 5)
+int w3Start = f_sessionMinute(window3, 0)
+int w3End = f_sessionMinute(window3, 5)
+int w4Start = f_sessionMinute(window4, 0)
+int w4End = f_sessionMinute(window4, 5)
+int w5Start = f_sessionMinute(window5, 0)
+int w5End = f_sessionMinute(window5, 5)
+int w6Start = f_sessionMinute(window6, 0)
+int w6End = f_sessionMinute(window6, 5)
+
+f_inWindow(int localMinute, int weekday, bool useWindow, int startMinute, int endMinute) =>
+    bool wraps = endMinute <= startMinute
+    bool afterMidnight = wraps and localMinute < endMinute
+    int owner = afterMidnight ? (weekday == dayofweek.sunday ? dayofweek.saturday : weekday - 1) : weekday
+    bool inside = wraps ? localMinute >= startMinute or afterMidnight : localMinute >= startMinute and localMinute < endMinute
+    useWindow and inside and f_dayAllowed(owner)
+
+f_windowsAt(int stamp) =>
+    int weekday = dayofweek(stamp, windowZone)
+    int localMinute = f_minuteOfDay(stamp, windowZone)
+    windowsEnabled ?
+         f_inWindow(localMinute, weekday, useWindow1, w1Start, w1End) or
+         f_inWindow(localMinute, weekday, useWindow2, w2Start, w2End) or
+         f_inWindow(localMinute, weekday, useWindow3, w3Start, w3End) or
+         f_inWindow(localMinute, weekday, useWindow4, w4Start, w4End) or
+         f_inWindow(localMinute, weekday, useWindow5, w5Start, w5End) or
+         f_inWindow(localMinute, weekday, useWindow6, w6Start, w6End) :
+         f_dayAllowed(weekday)
+
+f_tradeDayAllowed(int stamp) =>
+    f_dayAllowed(dayofweek(stamp, windowZone)) or (windowsEnabled and f_windowsAt(stamp))
+
+f_cutoff(int stamp) =>
+    f_clock(stamp, closeZone, closeHour * 60 + closeMinute)
+
+f_entryTimeAllowed(int stamp) =>
+    not na(stamp) and f_tradeDayAllowed(stamp) and (not windowsEnabled or not requireWindow or f_windowsAt(stamp)) and (not dailyClose or stamp < f_cutoff(stamp))
+
+// Window exits are computed on the union of enabled windows. Adjacent windows remain continuous.
+f_windowEdge(int since, int until, bool useWindow, int endMinute) =>
+    int ending = f_clock(since, windowZone, endMinute)
+    if ending <= since
+        ending := f_clock(since, windowZone, endMinute, 1)
+    // A weekend or holiday can span multiple occurrences. Also inspect the most recent end.
+    int latest = f_clock(until, windowZone, endMinute)
+    if latest > until
+        latest := f_clock(until, windowZone, endMinute, -1)
+    useWindow and ((ending <= until and f_windowsAt(ending - 1) and not f_windowsAt(ending)) or
+         (latest > since and latest <= until and f_windowsAt(latest - 1) and not f_windowsAt(latest)))
+
+f_windowEnded(int since, int until) =>
+    windowsEnabled and not na(since) and not na(until) and
+         (f_windowEdge(since, until, useWindow1, w1End) or f_windowEdge(since, until, useWindow2, w2End) or
+         f_windowEdge(since, until, useWindow3, w3End) or f_windowEdge(since, until, useWindow4, w4End) or
+         f_windowEdge(since, until, useWindow5, w5End) or f_windowEdge(since, until, useWindow6, w6End))
+
+// These source, smoothing and band formulas match DevTrader EMA Directional Bands.
+f_source(simple string source) =>
+    switch source
+        "Open" => open
+        "High" => high
+        "Low" => low
+        "HL2" => hl2
+        "HLC3" => hlc3
+        "OHLC4" => ohlc4
+        "HLCC4" => hlcc4
+        => close
+
+f_atr(simple int length, simple string smoothing) =>
+    float trueRange = ta.tr(true)
+    switch smoothing
+        "SMA" => ta.sma(trueRange, length)
+        "EMA" => ta.ema(trueRange, length)
+        "WMA" => ta.wma(trueRange, length)
+        => ta.rma(trueRange, length)
+
+f_atrHistory() =>
+    float value = f_atr(atrLength, atrSmoothing)
+    [value[1], time_close[1], value[2]]
+
+f_emaHistory() =>
+    float value = ta.ema(f_source(emaSource), emaLength)
+    [value[1], value[1 + emaSlopeBars], time_close[1], value[2], value[2 + emaSlopeBars]]
+
+f_bandDistance(string mode, float ema, float atr, float percentage, float multiplier, float points) =>
+    mode == PERCENT ? math.abs(ema) * percentage / 100.0 : mode == ATR ? atr * multiplier : points
+
+f_efficiency(float net, float total) =>
+    na(net) or na(total) ? na : total > 0 ? math.min(1.0, math.abs(net) / total) : 0.0
+
+f_impulseSizePass(float movement, float reference, float minimum, bool checkMaximum, float maximum) =>
+    not na(reference) and reference > 0 and math.abs(movement) >= minimum * reference and (not checkMaximum or math.abs(movement) <= maximum * reference)
+
+f_efficiencyPass(int side, float ratio, float net, float minimum, bool sameLookback) =>
+    not na(ratio) and ratio >= minimum and (sameLookback or side * net > 0)
+
+f_depth(int side, float endpoint, float price, float movement) =>
+    side * (endpoint - price) / movement * 100.0
+
+f_depthPass(float depth, float minimum, float maximum) =>
+    depth >= minimum and depth <= maximum
+
+f_ageExpired(int age, int maximum) =>
+    age > maximum
+
+f_afterRetracement(int age, int retracedAge) =>
+    not na(retracedAge) and age > retracedAge
+
+f_timeDue(string measurement, int elapsedMs, int completed, int maxMinutes, int maxBars) =>
+    measurement == "Minutes" ? elapsedMs >= maxMinutes * 60000 : completed >= maxBars
+
+f_recovery(int side, string mode, float o, float h, float l, float c, float previousHigh, float previousLow, float shallow, float endpoint, float priorAtr) =>
+    bool matchesCandle = side * (c - o) > 0
+    float candleRange = h - l
+    float bodyRatio = candleRange > 0 ? math.abs(c - o) / candleRange : 0.0
+    float location = candleRange > 0 ? (side == 1 ? c - l : h - c) / candleRange : 0.0
+    float beyond = switch mode
+        PREVIOUS => side == 1 ? previousHigh : previousLow
+        ZONE => shallow
+        ENDPOINT => endpoint
+        => na
+    bool mechanism = mode == CANDLE ? matchesCandle : not na(beyond) and side * (c - beyond) > 0
+    mechanism and (not directionalRecovery or matchesCandle) and (not useBody or bodyRatio >= minBody / 100.0) and
+         (not useRecoveryAtr or (not na(priorAtr) and priorAtr > 0 and candleRange >= recoveryAtr * priorAtr)) and
+         (not useCloseLocation or location > closeLocation / 100.0)
+
+f_priceOutward(float price, int side, float tick) =>
+    float units = price / tick
+    (side == 1 ? math.floor(units + 0.00000001) : math.ceil(units - 0.00000001)) * tick
+
+f_stopDistanceTicks(float distance, float tick) =>
+    not na(distance) and distance > 0 ? math.max(1, int(math.ceil(distance / tick - 0.00000001))) : na
+
+f_targetDistanceTicks(float distance, float tick) =>
+    not na(distance) and distance > 0 ? math.max(1, int(math.round(distance / tick))) : na
+
+f_validRisk(float distance, float tick, bool checkMin, int minimum, bool checkMax, int maximum) =>
+    not na(distance) and distance / tick >= 1.0 - 0.00000001 and
+         (not checkMin or distance / tick >= minimum - 0.00000001) and
+         (not checkMax or distance / tick <= maximum + 0.00000001)
+
+f_contracts(float budget, float perContract, int minimum, int maximum) =>
+    int candidate = not na(perContract) and perContract > 0 and not na(budget) and budget > 0 ? int(math.floor(budget / perContract)) : 0
+    candidate >= minimum ? math.min(candidate, maximum) : 0
+
+f_limit(int side, float h, float l, float percent, float tick) =>
+    float raw = side == 1 ? h - (h - l) * percent / 100.0 : l + (h - l) * percent / 100.0
+    f_priceOutward(raw, side, tick)
+
+f_stopAt(int side, float entry, float level, int ticks, float tick) =>
+    na(level) ? (na(ticks) ? na : math.round((entry - side * ticks * tick) / tick) * tick) : level
+
+f_targetAt(int side, float entry, int ticks, float tick) =>
+    na(ticks) ? na : math.round((entry + side * ticks * tick) / tick) * tick
+
+f_rvol(float sample, float baseline, bool dataReady) =>
+    dataReady and not na(sample) and not na(baseline) and baseline > 0 ? sample / baseline : na
+
+method roll(Daily stats, int stamp) =>
+    int key = f_dateKey(stamp, tradingDayZone)
+    if na(stats.dateKey) or key != stats.dateKey
+        stats.dateKey := key
+        stats.total := 0
+        stats.longs := 0
+        stats.shorts := 0
+        stats.wins := 0
+        stats.losses := 0
+        stats.streak := 0
+        stats.net := 0.0
+
+method restriction(Daily stats, int side, int stamp, int index) =>
+    bool sameDay = stats.dateKey == f_dateKey(stamp, tradingDayZone)
+    string result = switch
+        useCooldown and not na(stats.lastExitBar) and index - stats.lastExitBar <= cooldownBars => "Exit cooldown"
+        not sameDay => NO_REASON
+        useTotalLimit and stats.total >= totalLimit => "Daily trade limit"
+        side == 1 and useLongLimit and stats.longs >= longLimit => "Daily LONG trade limit"
+        side == -1 and useShortLimit and stats.shorts >= shortLimit => "Daily SHORT trade limit"
+        useWinLimit and stats.wins >= winLimit => "Daily winning trade limit"
+        useLossLimit and stats.losses >= lossLimit => "Daily losing trade limit"
+        useStreakLimit and stats.streak >= streakLimit => "Daily consecutive losses"
+        useMoneyLoss and stats.net <= -moneyLoss => "Daily monetary loss limit"
+        useMoneyProfit and stats.net >= moneyProfit => "Daily monetary profit limit"
+        => NO_REASON
+    result
+
+f_stateName(int state) =>
+    switch state
+        IMPULSE_DETECTED => "IMPULSE DETECTED"
+        WAITING_FOR_RETRACEMENT => "WAITING FOR RETRACEMENT"
+        WAITING_FOR_RECOVERY => "WAITING FOR RECOVERY"
+        ORDER_PENDING => "ORDER PENDING"
+        IN_TRADE => "IN TRADE"
+        CANCELLED => "CANCELLED"
+        EXPIRED => "EXPIRED"
+        => "IDLE"
+
+f_number(float value) =>
+    na(value) ? "null" : str.tostring(value, "#.########")
+
+f_json(string event, int side, string id, int stamp, float entry = na, float stop = na, float target = na, float qty = na, float rr = na) =>
+    '{"strategy":"DevTrader Impulse Recovery","event":"' + event + '","symbol":"' + syminfo.tickerid +
+         '","direction":"' + f_side(side) + '","entry":' + f_number(entry) + ',"stopLoss":' + f_number(stop) +
+         ',"takeProfit":' + f_number(target) + ',"contracts":' + f_number(qty) + ',"riskReward":' + f_number(rr) +
+         ',"setupId":"' + id + '","timestamp":' + str.tostring(stamp) + '}'
+
+f_emit(string event, Setup s, int stamp) =>
+    if signalAlerts and barstate.isrealtime
+        alert(f_json(event, s.side, s.id, stamp), alert.freq_all)
+
+method finish(Setup s, Counts counts, int state, string reason, int index, int stamp) =>
+    s.state := state
+    s.reason := reason
+    s.terminalBar := index
+    s.terminalTime := stamp
+    if state == EXPIRED
+        counts.expired += 1
+    f_emit(state == EXPIRED ? "SETUP_EXPIRED" : "SETUP_CANCELLED", s, stamp)
+
+f_emaPass(int side, float price, float ema, float comparison) =>
+    not na(ema) and side * (price - ema) > 0 and (not useEmaSlope or (not na(comparison) and side * (ema - comparison) > 0))
+
+int chartSeconds = timeframe.in_seconds()
+string atrTf = atrTimeframe == "" ? timeframe.period : atrTimeframe
+string emaTf = emaTimeframe == "" ? timeframe.period : emaTimeframe
+int atrSeconds = timeframe.in_seconds(atrTf)
+int emaSeconds = timeframe.in_seconds(emaTf)
+bool needsEma = useEma or useBands or showEma or showBands
+
+if barstate.isfirst
+    if not chart.is_standard or timeframe.isticks or na(chartSeconds)
+        runtime.error("Use a standard, time-based OHLC chart for consistent signal and order prices.")
+    if atrSeconds < chartSeconds
+        runtime.error("ATR timeframe must be the chart timeframe or higher.")
+    if needsEma and emaSeconds < chartSeconds
+        runtime.error("The enabled EMA calculation requires a timeframe at least as high as the chart.")
+    if minRetrace > maxRetrace
+        runtime.error("Minimum retracement cannot exceed maximum retracement.")
+    if useMaxImpulse and minImpulse > maxImpulse
+        runtime.error("Minimum impulse size cannot exceed the enabled maximum.")
+    if useMinStop and useMaxStop and minStopTicks > maxStopTicks
+        runtime.error("Minimum stop distance cannot exceed the enabled maximum.")
+    if minimumContracts > maximumContracts
+        runtime.error("Minimum contracts cannot exceed maximum contracts.")
+
+float atrValue = f_atr(atrLength, atrSmoothing)
+if atrSeconds > chartSeconds
+    [latest, observedAt, prior] = request.security(syminfo.tickerid, atrTf, f_atrHistory(), lookahead = barmerge.lookahead_on)
+    atrValue := not na(observedAt) and observedAt <= time ? latest : prior
+
+float chartEma = ta.ema(f_source(emaSource), emaLength)
+float emaValue = chartEma
+float emaComparison = chartEma[emaSlopeBars]
+if needsEma and emaSeconds > chartSeconds
+    [latest, comparison, observedAt, prior, priorComparison] = request.security(syminfo.tickerid, emaTf, f_emaHistory(), lookahead = barmerge.lookahead_on)
+    bool knownAtOpen = not na(observedAt) and observedAt <= time
+    emaValue := knownAtOpen ? latest : prior
+    emaComparison := knownAtOpen ? comparison : priorComparison
+
+float bandDistance = f_bandDistance(bandMode, emaValue, atrValue, bandPercent, bandAtr, bandPoints)
+float upper = emaValue + bandDistance
+float lower = emaValue - bandDistance
+
+const string NY = "America/New_York"
+int nyStart = f_clock(time, NY, 570)
+int nyEnd = f_clock(time, NY, 960)
+bool inNyRth = time >= nyStart and time < nyEnd and time_close <= nyEnd
+bool nyAnchor = inNyRth and (time == nyStart or (not na(time[1]) and (not inNyRth[1] or nyStart != nyStart[1])))
+bool dailyAnchor = ta.change(time_tradingday) != 0
+float vwapValue = na
+if useVwap or showVwap
+    vwapValue := ta.vwap(f_source(vwapSource), vwapAnchor == "Daily" ? dailyAnchor : nyAnchor)
+if (vwapAnchor != "Daily" and not inNyRth) or na(volume)
+    vwapValue := na
+
+int erLength = useImpulseLookback ? impulseLength : efficiencyLength
+float impulseMove = close - close[impulseLength]
+float referenceAtr = atrValue[impulseLength]
+float erNet = close - close[erLength]
+float efficiency = f_efficiency(erNet, math.sum(math.abs(close - close[1]), erLength))
+float upCandles = math.sum(close > open ? 1 : 0, impulseLength)
+float downCandles = math.sum(close < open ? 1 : 0, impulseLength)
+float previousHigh = ta.highest(high[1], breakoutLength)
+float previousLow = ta.lowest(low[1], breakoutLength)
+float sampleVolume = math.sum(nz(volume), impulseLength) / impulseLength
+float sampleCount = math.sum(na(volume) ? 0 : 1, impulseLength)
+float baselineVolume = math.sum(nz(volume), volumeLength) / volumeLength
+float baselineCount = math.sum(na(volume) ? 0 : 1, volumeLength)
+float impulseRvol = f_rvol(sampleVolume, baselineVolume[impulseLength], sampleCount == impulseLength and baselineCount[impulseLength] == volumeLength)
+float signalRvol = f_rvol(volume, baselineVolume[1], not na(volume) and baselineCount[1] == volumeLength)
+
+bool insideNow = f_windowsAt(time)
+bool insideNext = f_windowsAt(time_close)
+bool impulseEmaEnabled = useEma and f_atStage(emaStage, IMPULSE_STAGE)
+bool impulseVolumeEnabled = useVolume and f_atStage(volumeStage, IMPULSE_STAGE)
+bool signalEmaEnabled = useEma and f_atStage(emaStage, SIGNAL_STAGE)
+bool signalVolumeEnabled = useVolume and f_atStage(volumeStage, SIGNAL_STAGE)
+int candidateSide = impulseMove > 0 ? 1 : impulseMove < 0 ? -1 : 0
+bool sizePass = f_impulseSizePass(impulseMove, referenceAtr, minImpulse, useMaxImpulse, maxImpulse)
+bool impulseCandlesPass = not useImpulseCandles or (candidateSide == 1 ? upCandles : downCandles) >= minImpulseCandles
+bool efficiencyPass = not useEfficiency or f_efficiencyPass(candidateSide, efficiency, erNet, minEfficiency, useImpulseLookback)
+bool impulseEmaPass = not impulseEmaEnabled or f_emaPass(candidateSide, close, emaValue, emaComparison)
+bool impulseVolumePass = not impulseVolumeEnabled or (not na(impulseRvol) and impulseRvol >= minRvol)
+bool impulseWindow = f_tradeDayAllowed(time) and (detectOutside or insideNow)
+bool qualifyingImpulse = impulseWindow and sizePass and impulseCandlesPass and efficiencyPass and impulseEmaPass and impulseVolumePass
+
+method invalidation(Setup s, bool windowEnded, bool includeWindow, bool includeTimeout) =>
+    int age = bar_index - s.detectedBar
+    string result = switch
+        includeWindow and windowEnded => "Trading window ended"
+        includeTimeout and expireSetup and f_ageExpired(age, maxSetupBars) => "Setup duration exceeded"
+        model != MODEL_A and invalidateDepth and s.depth > maxRetrace => "Maximum retracement exceeded"
+        model != MODEL_A and invalidateEndpoint and na(s.retracedBar) and s.side * (close - s.endpoint) > 0 => "Impulse endpoint exceeded before retracement"
+        invalidateOrigin and s.side * (close - s.origin) < 0 => "Close crossed impulse starting price"
+        invalidateOpposite and qualifyingImpulse and candidateSide == -s.side => "Opposite qualifying impulse"
+        => NO_REASON
+    result
+
+method freeze(Setup s, int side) =>
+    s.state := IMPULSE_DETECTED
+    s.side := side
+    s.id := syminfo.tickerid + "|" + timeframe.period + "|" + str.tostring(time_close) + "|" + f_side(side)
+    s.detectedBar := bar_index
+    s.detectedTime := time_close
+    s.detectedOpen := time
+    s.originTime := time[impulseLength]
+    s.origin := close[impulseLength]
+    s.endpoint := close
+    s.movement := math.abs(impulseMove)
+    s.atr := referenceAtr
+    s.efficiency := efficiency
+    s.shallow := s.endpoint - side * s.movement * minRetrace / 100.0
+    s.deep := s.endpoint - side * s.movement * maxRetrace / 100.0
+    s.emaStatus := impulseEmaEnabled ? "PASS" : "WAIT"
+    s.volumeStatus := impulseVolumeEnabled ? "PASS" : "WAIT"
+
+method prepareOrder(Setup s) =>
+    float tick = syminfo.mintick
+    int side = s.side
+    s.plannedEntry := execution == LIMIT ? f_limit(side, high, low, limitRetracement, tick) : math.round_to_mintick(close)
+    float stopReference = stopAtrReference == "Frozen Impulse ATR" ? s.atr : atrValue
+    float configuredDistance = switch stopMode
+        POINTS => stopPoints
+        TICKS => stopTicks * tick
+        ATR => stopReference * atrStopMultiple
+        => na
+    s.absoluteStop := stopMode == IMPULSE_STOP ? f_priceOutward(s.endpoint - side * (s.movement * stopRetracement / 100.0 + stopBuffer * tick), side, tick) : na
+    int baseStopTicks = f_stopDistanceTicks(configuredDistance, tick)
+    s.relativeStopTicks := na(baseStopTicks) ? na : baseStopTicks + stopBuffer
+    float estimatedStop = f_stopAt(side, s.plannedEntry, s.absoluteStop, s.relativeStopTicks, tick)
+    float riskPoints = side * (s.plannedEntry - estimatedStop)
+    float independentTarget = switch targetMode
+        POINTS => targetPoints
+        TICKS => targetTicks * tick
+        ATR => s.atr * atrTargetMultiple
+        => na
+    s.relativeTargetTicks := f_targetDistanceTicks(independentTarget, tick)
+    float estimatedTarget = targetMode == RR ? riskPoints * rewardRisk : independentTarget
+    float perContract = strategy.convert_to_account(riskPoints * syminfo.pointvalue)
+    float budget = switch sizingMode
+        MONEY => moneyRisk
+        BALANCE => referenceBalance * riskPercent / 100.0
+        EQUITY => strategy.equity * riskPercent / 100.0
+        => na
+    float sizedRisk = perContract + (useCosts ? roundTripCost : 0)
+    int fixedQty = math.min(fixedContracts, maximumContracts)
+    s.quantity := sizingMode == FIXED ? (fixedQty >= minimumContracts ? fixedQty : 0) : f_contracts(budget, sizedRisk, minimumContracts, maximumContracts)
+    s.estimatedRisk := perContract * s.quantity
+    string rejection = switch
+        not f_validRisk(riskPoints, tick, useMinStop, minStopTicks, useMaxStop, maxStopTicks) => "Invalid estimated stop distance"
+        na(estimatedTarget) or estimatedTarget <= 0 => "Invalid target distance"
+        na(perContract) or perContract <= 0 => "Contract risk unavailable"
+        s.quantity == 0 => "Risk budget / contract limits rejected order"
+        => NO_REASON
+    rejection
+
+method submit(Setup s) =>
+    s.state := ORDER_PENDING
+    s.signalBar := bar_index
+    s.signalTime := time_close
+    float entryLimit = execution == LIMIT ? s.plannedEntry : na
+    int profitTicks = targetMode != RR ? s.relativeTargetTicks : not na(s.relativeStopTicks) ? f_targetDistanceTicks(s.relativeStopTicks * syminfo.mintick * rewardRisk, syminfo.mintick) : na
+    string nativeEntry = f_json(f_side(s.side) + "_ENTRY_FILLED", s.side, s.id, s.signalTime, qty = s.quantity)
+    string stopMessage = f_json("STOP_LOSS_FILLED", s.side, s.id, s.signalTime, stop = s.absoluteStop, qty = s.quantity)
+    string profitMessage = f_json("TAKE_PROFIT_FILLED", s.side, s.id, s.signalTime, qty = s.quantity)
+    if s.side == 1
+        strategy.entry(LONG_ORDER, strategy.long, qty = s.quantity, limit = entryLimit, alert_message = nativeEntry, disable_alert = not fillAlerts or actualEntryAlerts)
+    else
+        strategy.entry(SHORT_ORDER, strategy.short, qty = s.quantity, limit = entryLimit, alert_message = nativeEntry, disable_alert = not fillAlerts or actualEntryAlerts)
+    strategy.exit(BRACKET, from_entry = f_entryId(s.side), stop = s.absoluteStop, loss = s.relativeStopTicks, profit = profitTicks,
+         comment_loss = "STOP_LOSS_FILLED", comment_profit = "TAKE_PROFIT_FILLED",
+         alert_loss = stopMessage, alert_profit = profitMessage, disable_alert = not fillAlerts)
+
+method bracket(Trade t, Setup s, int stamp) =>
+    float rr = math.abs(t.target - t.entry) / t.initialRisk
+    string stopMessage = f_json("STOP_LOSS_FILLED", t.side, s.id, stamp, t.entry, t.stop, t.target, t.quantity, rr)
+    string profitMessage = f_json("TAKE_PROFIT_FILLED", t.side, s.id, stamp, t.entry, t.stop, t.target, t.quantity, rr)
+    strategy.exit(BRACKET, from_entry = f_entryId(t.side), stop = t.stop, limit = t.target,
+         comment_loss = "STOP_LOSS_FILLED", comment_profit = "TAKE_PROFIT_FILLED",
+         alert_loss = stopMessage, alert_profit = profitMessage, disable_alert = not fillAlerts)
+
+method closeTrade(Trade t, Setup s, string reason, int stamp, bool immediately) =>
+    t.exitQueued := true
+    t.exitReason := reason
+    string message = f_json(reason, t.side, s.id, stamp, t.entry, t.stop, t.target, t.quantity,
+         t.initialRisk > 0 ? math.abs(t.target - t.entry) / t.initialRisk : na)
+    strategy.close(f_entryId(t.side), comment = reason, alert_message = message, immediately = immediately, disable_alert = not fillAlerts)
+
+varip Setup setup = Setup.new()
+varip Trade trade = Trade.new()
+varip Daily daily = Daily.new()
+varip Counts longCounts = Counts.new()
+varip Counts shortCounts = Counts.new()
+varip int lastDecisionBar = na
+varip int seenClosed = 0
+varip float seenPosition = 0.0
+varip string lastRejection = ""
+varip string lastExit = ""
+varip string checkSize = "WAIT"
+varip string checkEfficiency = "WAIT"
+varip string lastImpulseFilter = "WAIT"
+
+bool opened = strategy.position_size != 0 and seenPosition == 0
+bool closed = strategy.closedtrades > seenClosed
+bool fillPass = strategy.position_size != seenPosition or closed
+bool decisionPass = barstate.isconfirmed and not fillPass and (na(lastDecisionBar) or lastDecisionBar != bar_index)
+
+// This branch may run before a candle closes. Use only fill metadata and already-frozen values.
+if opened
+    trade.side := strategy.position_size > 0 ? 1 : -1
+    trade.entryBar := strategy.opentrades.entry_bar_index(0)
+    trade.entryTime := strategy.opentrades.entry_time(0)
+    trade.entry := strategy.position_avg_price
+    trade.quantity := math.abs(strategy.position_size)
+    trade.initialStop := f_stopAt(trade.side, trade.entry, setup.absoluteStop, setup.relativeStopTicks, syminfo.mintick)
+    trade.stop := trade.initialStop
+    trade.initialRisk := trade.side * (trade.entry - trade.stop)
+    int fillTargetTicks = targetMode == RR ? f_targetDistanceTicks(trade.initialRisk * rewardRisk, syminfo.mintick) : setup.relativeTargetTicks
+    trade.target := f_targetAt(trade.side, trade.entry, fillTargetTicks, syminfo.mintick)
+    trade.peak := trade.entry
+    trade.actualMoneyRisk := trade.initialRisk > 0 ? strategy.convert_to_account(trade.initialRisk * syminfo.pointvalue * trade.quantity) : na
+    setup.state := IN_TRADE
+    daily.roll(trade.entryTime)
+    string blockedAtFill = daily.restriction(trade.side, trade.entryTime, trade.entryBar)
+    daily.total += 1
+    if trade.side == 1
+        daily.longs += 1
+        longCounts.filled += 1
+    else
+        daily.shorts += 1
+        shortCounts.filled += 1
+    float actualRR = trade.initialRisk > 0 ? math.abs(trade.target - trade.entry) / trade.initialRisk : na
+    if actualEntryAlerts and barstate.isrealtime
+        alert(f_json(f_side(trade.side) + "_ENTRY_FILLED", trade.side, setup.id, trade.entryTime, trade.entry, trade.stop, trade.target, trade.quantity, actualRR), alert.freq_all)
+    bool fillRiskValid = f_validRisk(trade.initialRisk, syminfo.mintick, useMinStop, minStopTicks, useMaxStop, maxStopTicks) and not na(trade.target)
+    if not fillRiskValid
+        lastRejection := "Actual fill produced an invalid bracket"
+        strategy.cancel(BRACKET)
+        trade.closeTrade(setup, "INVALID_FILL_RISK", trade.entryTime, true)
+    else if not f_entryTimeAllowed(trade.entryTime) or blockedAtFill != NO_REASON
+        lastRejection := blockedAtFill != NO_REASON ? blockedAtFill : "Actual fill outside permitted schedule"
+        strategy.cancel(BRACKET)
+        trade.closeTrade(setup, "SESSION_EXIT", trade.entryTime, true)
+    else
+        trade.bracket(setup, trade.entryTime)
+
+if closed
+    int lastIndex = strategy.closedtrades - 1
+    for index = math.max(seenClosed, strategy.closedtrades.first_index) to lastIndex
+        int exitTime = strategy.closedtrades.exit_time(index)
+        // Signed fill-price P&L includes slippage. Subtract modeled round-trip commission once.
+        float gross = (strategy.closedtrades.exit_price(index) - strategy.closedtrades.entry_price(index)) * strategy.closedtrades.size(index) * syminfo.pointvalue
+        float net = strategy.convert_to_account(gross) - strategy.closedtrades.commission(index)
+        daily.roll(exitTime)
+        daily.net += net
+        trade.realizedNet += net
+    // A broker-emulator margin call can close only part of the position.
+    if strategy.position_size == 0
+        if trade.realizedNet > 0
+            daily.wins += 1
+            daily.streak := 0
+        else if trade.realizedNet < 0
+            daily.losses += 1
+            daily.streak += 1
+        trade.exitTime := strategy.closedtrades.exit_time(lastIndex)
+        string exitComment = strategy.closedtrades.exit_comment(lastIndex)
+        lastExit := na(exitComment) or exitComment == "" ? strategy.closedtrades.exit_id(lastIndex) : exitComment
+        daily.lastExitBar := strategy.closedtrades.exit_bar_index(lastIndex)
+        setup.state := IDLE
+        setup.terminalBar := daily.lastExitBar
+        setup.terminalTime := trade.exitTime
+    else
+        trade.quantity := math.abs(strategy.position_size)
+        if not trade.exitQueued
+            trade.bracket(setup, strategy.closedtrades.exit_time(lastIndex))
+
+seenPosition := strategy.position_size
+seenClosed := strategy.closedtrades
+
+Setup previousSetup = setup
+Trade previousTrade = trade
+
+if decisionPass
+    lastDecisionBar := bar_index
+    daily.roll(time_close)
+    bool windowEnded = windowsEnabled and (f_windowEnded(time_close[1], time_close) or (not insideNext and (insideNow or insideNext[1])))
+    bool wantsOrder = false
+    Counts candidateCounts = candidateSide == 1 ? longCounts : shortCounts
+    Counts setupCounts = setup.side == 1 ? longCounts : shortCounts
+
+    if setup.state == IN_TRADE and strategy.position_size != 0 and not trade.exitQueued
+        bool cutoffReached = dailyClose and time_close >= f_cutoff(trade.entryTime)
+        int completedCandles = bar_index - trade.entryBar + (execution == MARKET ? 1 : 0)
+        bool timedOut = useTimeExit and f_timeDue(timeMeasurement, time_close - trade.entryTime, completedCandles, durationMinutes, durationBars)
+        if cutoffReached or (closeAtWindowEnd and windowEnded)
+            trade.closeTrade(setup, "SESSION_EXIT", time_close, true)
+        else if timedOut
+            trade.closeTrade(setup, "TIME_EXIT", time_close, false)
+        else if (useBreakEven or useTrail) and (bar_index > trade.entryBar or execution == MARKET)
+            float favorable = trade.side == 1 ? high : low
+            if trade.side * (favorable - trade.peak) > 0
+                trade.peak := favorable
+            float achievedR = trade.side * (trade.peak - trade.entry) / trade.initialRisk
+            float nextStop = trade.stop
+            if useBreakEven and achievedR >= breakEvenR
+                float breakEven = trade.entry + trade.side * breakEvenOffset * syminfo.mintick
+                if trade.side * (close - breakEven) >= syminfo.mintick and trade.side * (trade.target - breakEven) >= syminfo.mintick and trade.side * (breakEven - nextStop) > 0
+                    nextStop := breakEven
+            if useTrail and achievedR >= trailR and not na(atrValue) and atrValue > 0
+                float candidate = trade.peak - trade.side * trailAtr * atrValue
+                float ceiling = (trade.side == 1 ? math.min(close, trade.target) : math.max(close, trade.target)) - trade.side * syminfo.mintick
+                float trailing = f_priceOutward(trade.side == 1 ? math.min(candidate, ceiling) : math.max(candidate, ceiling), trade.side, syminfo.mintick)
+                if trade.side * (trailing - nextStop) > 0
+                    nextStop := trailing
+            if nextStop != trade.stop
+                trade.stop := nextStop
+                trade.bracket(setup, time_close)
+
+    else if setup.state == ORDER_PENDING
+        float measured = retraceMode == "Close" ? close : setup.side == 1 ? low : high
+        setup.depth := f_depth(setup.side, setup.endpoint, measured, setup.movement)
+        string dailyBlock = daily.restriction(setup.side, time_close, bar_index)
+        bool requiredBoundary = not f_entryTimeAllowed(time_close)
+        string invalidation = execution == LIMIT and cancelLimitInvalid ? setup.invalidation(false, false, true) : NO_REASON
+        string pendingReason = switch
+            not enabled => "Strategy disabled"
+            dailyBlock != NO_REASON => dailyBlock
+            requiredBoundary => "Next execution outside permitted schedule"
+            execution == LIMIT and cancelLimitWindow and windowEnded => "Trading window ended"
+            invalidation != NO_REASON => invalidation
+            execution == LIMIT and bar_index - setup.signalBar >= limitBars => "Limit order expired"
+            execution == MARKET and bar_index > setup.signalBar => "Market order not filled"
+            => NO_REASON
+        if pendingReason != NO_REASON
+            strategy.cancel(f_entryId(setup.side))
+            strategy.cancel(BRACKET)
+            setupCounts.orderCancelled += 1
+            if dailyBlock != NO_REASON
+                setupCounts.dailyBlocked += 1
+            if pendingReason == "Maximum retracement exceeded"
+                setupCounts.depthInvalid += 1
+            bool expired = pendingReason == "Limit order expired" or pendingReason == "Setup duration exceeded"
+            lastRejection := pendingReason
+            setup.finish(setupCounts, expired ? EXPIRED : CANCELLED, pendingReason, bar_index, time_close)
+
+    else if setup.state == IMPULSE_DETECTED or setup.state == WAITING_FOR_RETRACEMENT or setup.state == WAITING_FOR_RECOVERY
+        setup.state := na(setup.retracedBar) ? WAITING_FOR_RETRACEMENT : WAITING_FOR_RECOVERY
+        int age = bar_index - setup.detectedBar
+        float measured = retraceMode == "Close" ? close : setup.side == 1 ? low : high
+        setup.depth := f_depth(setup.side, setup.endpoint, measured, setup.movement)
+        string dailyBlock = daily.restriction(setup.side, time_close, bar_index)
+        string invalidation = setup.invalidation(windowEnded, cancelAtWindowEnd, true)
+        string reject = not enabled ? "Strategy disabled" : dailyBlock != NO_REASON ? dailyBlock : invalidation
+        if reject != NO_REASON
+            if dailyBlock != NO_REASON
+                setupCounts.dailyBlocked += 1
+            if reject == "Maximum retracement exceeded"
+                setupCounts.depthInvalid += 1
+            lastRejection := reject
+            setup.finish(setupCounts, reject == "Setup duration exceeded" ? EXPIRED : CANCELLED, reject, bar_index, time_close)
+        else if age > 0
+            if setup.state == WAITING_FOR_RETRACEMENT
+                setup.retraceRun := f_depthPass(setup.depth, minRetrace, maxRetrace) ? setup.retraceRun + 1 : 0
+                if setup.retraceRun >= retraceCandles
+                    setup.retracedBar := bar_index
+                    setup.state := WAITING_FOR_RECOVERY
+                    setupCounts.retracements += 1
+                    f_emit(f_side(setup.side) + "_RETRACEMENT_CONFIRMED", setup, time_close)
+                    wantsOrder := model == MODEL_C
+            else if f_afterRetracement(bar_index, setup.retracedBar)
+                bool recoveryPass = f_recovery(setup.side, recoveryMode, open, high, low, close, previousHigh, previousLow, setup.shallow, setup.endpoint, atrValue[1])
+                setup.recoveryStatus := recoveryPass ? "PASS" : "WAIT"
+                wantsOrder := recoveryPass
+
+    else if na(setup.terminalBar) or bar_index > setup.terminalBar
+        if setup.state != IDLE
+            setup := Setup.new()
+        checkSize := "WAIT"
+        checkEfficiency := "WAIT"
+        lastImpulseFilter := "WAIT"
+        if enabled and impulseWindow and f_allowed(candidateSide)
+            checkSize := sizePass and impulseCandlesPass ? "PASS" : "FAIL"
+            checkEfficiency := not useEfficiency ? "OFF" : sizePass and impulseCandlesPass ? (efficiencyPass ? "PASS" : "FAIL") : "WAIT"
+            if sizePass and impulseCandlesPass
+                if not efficiencyPass
+                    candidateCounts.efficiencyRejected += 1
+                    lastRejection := "Impulse efficiency failed"
+                else if not impulseEmaPass
+                    lastImpulseFilter := "EMA"
+                    lastRejection := na(emaValue) or (useEmaSlope and na(emaComparison)) ? "Impulse EMA unavailable" : "Impulse EMA direction failed"
+                else if not impulseVolumePass
+                    lastImpulseFilter := "Volume"
+                    lastRejection := na(impulseRvol) ? "Impulse volume unavailable" : "Impulse relative volume failed"
+                else
+                    string dailyBlock = daily.restriction(candidateSide, time_close, bar_index)
+                    if dailyBlock != NO_REASON
+                        candidateCounts.dailyBlocked += 1
+                        lastRejection := dailyBlock
+                    else if dailyClose and time_close >= f_cutoff(time_close)
+                        lastRejection := "Mandatory daily cutoff"
+                    else
+                        setup := Setup.new()
+                        setup.freeze(candidateSide)
+                        setupCounts := candidateCounts
+                        candidateCounts.impulses += 1
+                        f_emit(f_side(setup.side) + "_IMPULSE_DETECTED", setup, time_close)
+                        wantsOrder := model == MODEL_A
+
+    if wantsOrder
+        bool emaOk = not signalEmaEnabled or f_emaPass(setup.side, close, emaValue, emaComparison)
+        bool volumeOk = not signalVolumeEnabled or (not na(signalRvol) and signalRvol >= minRvol)
+        bool bandsOk = not useBands or (not na(bandDistance) and (setup.side == 1 ? close > upper : close < lower))
+        bool vwapOk = not useVwap or (not na(vwapValue) and setup.side * (close - vwapValue) > 0)
+        string dailyBlock = daily.restriction(setup.side, time_close, bar_index + 1)
+        bool signalWindowOk = (not windowsEnabled or not requireWindow or insideNow) and f_entryTimeAllowed(time_close)
+        setup.emaStatus := signalEmaEnabled ? (emaOk ? "PASS" : "FAIL") : setup.emaStatus
+        setup.volumeStatus := signalVolumeEnabled ? (volumeOk ? "PASS" : "FAIL") : setup.volumeStatus
+        setup.bandStatus := bandsOk ? "PASS" : "FAIL"
+        setup.vwapStatus := vwapOk ? "PASS" : "FAIL"
+        string reject = switch
+            not signalWindowOk => "Signal or expected fill outside permitted schedule"
+            dailyBlock != NO_REASON => dailyBlock
+            not emaOk => na(emaValue) or (useEmaSlope and na(emaComparison)) ? "Signal EMA unavailable" : "Signal EMA direction failed"
+            not volumeOk => na(signalRvol) ? "Signal volume unavailable" : "Signal relative volume failed"
+            not bandsOk => na(bandDistance) or na(emaValue) ? "EMA bands unavailable" : "EMA band threshold failed"
+            not vwapOk => na(vwapValue) ? "Session VWAP unavailable" : "VWAP direction failed"
+            => NO_REASON
+        if reject == NO_REASON
+            if model == MODEL_B
+                setup.recoveryTime := time
+                setup.recoveryPrice := close
+                setupCounts.recoveries += 1
+                f_emit(f_side(setup.side) + "_RECOVERY_CONFIRMED", setup, time_close)
+            reject := setup.prepareOrder()
+            setup.sizingStatus := reject == NO_REASON ? "PASS" : "FAIL"
+            if reject == NO_REASON
+                trade := Trade.new()
+                setupCounts.submitted += 1
+                setup.submit()
+            else
+                setupCounts.riskRejected += 1
+        else if dailyBlock != NO_REASON
+            setupCounts.dailyBlocked += 1
+        if reject != NO_REASON
+            lastRejection := reject
+            // A/C have exactly one signal candle; B may retry a blocked optional filter on a later recovery.
+            bool retryRecovery = model == MODEL_B and dailyBlock == NO_REASON and
+                 (not signalWindowOk and not cancelAtWindowEnd or signalWindowOk and (not emaOk or not volumeOk or not bandsOk or not vwapOk))
+            if not retryRecovery
+                setup.finish(setupCounts, CANCELLED, reject, bar_index, time_close)
+
+type Drawing
+    string id = ""
+    line impulse = na
+    label startPrice = na
+    label endPrice = na
+    label directionMarker = na
+    box zone = na
+    line shallow = na
+    line deep = na
+    label shallowText = na
+    label deepText = na
+    label recovery = na
+    label fill = na
+    line entry = na
+    line stop = na
+    line target = na
+    box risk = na
+    box reward = na
+    label entryTag = na
+    label stopTag = na
+    label targetTag = na
+    bool positionPreview = false
+    label ended = na
+
+f_lineStyle(string setting) =>
+    setting == "Dotted" ? line.style_dotted : setting == "Dashed" ? line.style_dashed : line.style_solid
+
+f_level(int first, int last, float price, color tint) =>
+    line.new(first, price, last, price, xloc = xloc.bar_time, color = color.new(tint, lineTransparency),
+         width = levelWidth, style = f_lineStyle(levelStyle))
+
+f_displaySize(string setting) =>
+    switch setting
+        "Tiny" => size.tiny
+        "Normal" => size.normal
+        "Large" => size.large
+        => size.small
+
+f_mark(int stamp, float price, string caption, string shape, color tint, string hint) =>
+    label.new(stamp, price, caption, xloc = xloc.bar_time, style = shape, color = color.new(tint, markerTransparency),
+         textcolor = chart.fg_color, size = f_displaySize(markerSize), tooltip = hint)
+
+f_positionLevel(line level, int first, int last, float price, color tint, string style) =>
+    line result = level
+    if na(price)
+        line.delete(result)
+        result := na
+    else if na(result)
+        result := line.new(first, price, last, price, xloc = xloc.bar_time,
+             color = color.new(tint, lineTransparency), width = levelWidth, style = style)
+    else
+        line.set_xy1(result, first, price)
+        line.set_xy2(result, last, price)
+        line.set_style(result, style)
+    result
+
+f_positionArea(box area, int first, int last, float entry, float level, color tint) =>
+    box result = area
+    if na(level)
+        box.delete(result)
+        result := na
+    else
+        float top = math.max(entry, level)
+        float bottom = math.min(entry, level)
+        if na(result)
+            result := box.new(first, top, last, bottom, xloc = xloc.bar_time,
+                 border_color = na, bgcolor = color.new(tint, riskTransparency))
+        else
+            box.set_lefttop(result, first, top)
+            box.set_rightbottom(result, last, bottom)
+    result
+
+f_positionTag(label tag, int stamp, float price, string caption, color tint) =>
+    label result = tag
+    if na(price)
+        label.delete(result)
+        result := na
+    else
+        string value = caption + "  " + str.tostring(price, format.mintick)
+        if na(result)
+            result := label.new(stamp, price, value, xloc = xloc.bar_time, style = label.style_label_right,
+                 color = color.new(tint, 75), textcolor = chart.fg_color, size = size.small)
+        else
+            label.set_xy(result, stamp, price)
+            label.set_text(result, value)
+    result
+
+method clearPosition(Drawing d) =>
+    line.delete(d.entry)
+    line.delete(d.stop)
+    line.delete(d.target)
+    box.delete(d.risk)
+    box.delete(d.reward)
+    label.delete(d.entryTag)
+    label.delete(d.stopTag)
+    label.delete(d.targetTag)
+    d.entry := na
+    d.stop := na
+    d.target := na
+    d.risk := na
+    d.reward := na
+    d.entryTag := na
+    d.stopTag := na
+    d.targetTag := na
+    d.positionPreview := false
+
+int positionProjectionMs = chartSeconds * 1000 * positionProjectionBars
+
+method drawPosition(Drawing d, int first, int last, float entry, float stop, float target, string caption, bool preview, bool showTags, bool managed = false) =>
+    string style = preview ? line.style_dotted : line.style_solid
+    bool shade = showRiskBoxes and not na(stop) and not na(target)
+    d.risk := f_positionArea(d.risk, first, last, entry, shade ? stop : na, positionRiskColor)
+    d.reward := f_positionArea(d.reward, first, last, entry, shade ? target : na, positionRewardColor)
+    d.entry := f_positionLevel(d.entry, first, last, showEntry ? entry : na, entryColor, style)
+    d.stop := f_positionLevel(d.stop, first, last, showStop ? stop : na, stopColor, style)
+    d.target := f_positionLevel(d.target, first, last, showTarget ? target : na, targetColor, style)
+    float riskPoints = math.abs(entry - stop)
+    string rr = riskPoints > 0 and not na(target) ? " · " + str.tostring(math.abs(target - entry) / riskPoints, "#.##") + "R" : ""
+    int tagTime = math.max(first, last - positionProjectionMs)
+    d.entryTag := f_positionTag(d.entryTag, tagTime, showTags and showEntry ? entry : na, caption + rr, entryColor)
+    d.stopTag := f_positionTag(d.stopTag, tagTime, showTags and showStop ? stop : na, managed ? "Initial SL" : "SL", stopColor)
+    d.targetTag := f_positionTag(d.targetTag, tagTime, showTags and showTarget ? target : na, "TP", targetColor)
+    d.positionPreview := preview
+
+method remove(Drawing d) =>
+    line.delete(d.impulse)
+    label.delete(d.startPrice)
+    label.delete(d.endPrice)
+    label.delete(d.directionMarker)
+    box.delete(d.zone)
+    line.delete(d.shallow)
+    line.delete(d.deep)
+    label.delete(d.shallowText)
+    label.delete(d.deepText)
+    label.delete(d.recovery)
+    label.delete(d.fill)
+    d.clearPosition()
+    label.delete(d.ended)
+
+method update(Drawing d, Setup s, Trade t, int now, bool current) =>
+    color tint = s.side == 1 ? longColor : shortColor
+    if d.id == ""
+        d.id := s.id
+        if showImpulseLine
+            d.impulse := line.new(s.originTime, s.origin, s.detectedOpen, s.endpoint, xloc = xloc.bar_time,
+                 color = color.new(tint, lineTransparency), width = impulseWidth, style = f_lineStyle(impulseStyle))
+        if showEndpoints
+            d.startPrice := f_mark(s.originTime, s.origin, "", label.style_circle, tint, "Impulse origin " + str.tostring(s.origin, format.mintick))
+            d.endPrice := f_mark(s.detectedOpen, s.endpoint, "", label.style_circle, tint, "Frozen impulse endpoint " + str.tostring(s.endpoint, format.mintick))
+        if showImpulseMarker
+            d.directionMarker := f_mark(s.detectedOpen, s.endpoint, "", s.side == 1 ? label.style_triangleup : label.style_triangledown, tint, f_side(s.side) + " impulse confirmed")
+
+    int zoneEnd = not na(s.signalTime) ? s.signalTime : not na(s.terminalTime) ? s.terminalTime : now
+    if model != MODEL_A
+        if showZone and na(d.zone)
+            d.zone := box.new(s.detectedTime, math.max(s.shallow, s.deep), zoneEnd, math.min(s.shallow, s.deep),
+                 xloc = xloc.bar_time, border_color = color.new(tint, lineTransparency), border_width = levelWidth,
+                 border_style = f_lineStyle(levelStyle), bgcolor = color.new(tint, zoneTransparency))
+        if showZone
+            box.set_right(d.zone, zoneEnd)
+        if showZoneLevels and na(d.shallow)
+            d.shallow := f_level(s.detectedTime, zoneEnd, s.shallow, tint)
+            d.deep := f_level(s.detectedTime, zoneEnd, s.deep, tint)
+            d.shallowText := f_mark(zoneEnd, s.shallow, str.tostring(minRetrace) + "%", label.style_label_left, tint, "Shallow retracement boundary")
+            d.deepText := f_mark(zoneEnd, s.deep, str.tostring(maxRetrace) + "%", label.style_label_left, tint, "Deep retracement boundary")
+        if showZoneLevels
+            line.set_x2(d.shallow, zoneEnd)
+            line.set_x2(d.deep, zoneEnd)
+            label.set_x(d.shallowText, zoneEnd)
+            label.set_x(d.deepText, zoneEnd)
+    if showRecovery and not na(s.recoveryTime) and na(d.recovery)
+        d.recovery := f_mark(s.recoveryTime, s.recoveryPrice, "R", label.style_diamond, tint, f_side(s.side) + " recovery confirmed")
+
+    int candleMs = chartSeconds * 1000
+    if not na(s.signalBar) and not na(t.entryTime)
+        bool active = na(t.exitTime)
+        int tradeEnd = active ? math.max(t.entryTime, now) + positionProjectionMs : math.max(t.exitTime, t.entryTime + candleMs)
+        if showFill and na(d.fill)
+            d.fill := f_mark(t.entryTime, t.entry, "F", label.style_circle, entryColor, "Simulated " + f_side(t.side) + " fill")
+        d.drawPosition(t.entryTime, tradeEnd, t.entry, t.initialRisk > 0 ? t.initialStop : na,
+             t.target, f_side(t.side) + " fill", false, current and active, t.stop != t.initialStop)
+    else
+        bool pending = s.state == ORDER_PENDING
+        bool estimating = s.state == WAITING_FOR_RECOVERY and model == MODEL_B and f_entryTimeAllowed(now) and
+             (not windowsEnabled or not requireWindow or insideNow)
+        bool preview = current and showOrderPreview and (showEntry or showStop or showTarget or showRiskBoxes) and (pending or estimating)
+        if preview
+            Setup plan = s
+            if estimating
+                // Evaluate the last closed candle as a possible signal without changing the live setup.
+                plan := s.copy()
+                preview := plan.prepareOrder() == NO_REASON
+            if preview
+                float tick = syminfo.mintick
+                float stop = f_stopAt(plan.side, plan.plannedEntry, plan.absoluteStop, plan.relativeStopTicks, tick)
+                float riskPoints = plan.side * (plan.plannedEntry - stop)
+                int profitTicks = targetMode == RR ? f_targetDistanceTicks(riskPoints * rewardRisk, tick) : plan.relativeTargetTicks
+                float target = f_targetAt(plan.side, plan.plannedEntry, profitTicks, tick)
+                string entryType = execution == LIMIT ? (plan.side == 1 ? "Buy limit" : "Sell limit") : f_side(plan.side) + " market"
+                string caption = entryType + (estimating ? " setup est." : execution == MARKET ? " est." : "")
+                int first = pending ? s.signalTime : now
+                d.drawPosition(first, now + positionProjectionMs, plan.plannedEntry, stop, target, caption, true, true)
+        if not preview and d.positionPreview
+            d.clearPosition()
+    if (s.state == CANCELLED or s.state == EXPIRED) and na(d.ended)
+        bool showTerminal = s.state == CANCELLED ? showCancelled : showExpired
+        if showTerminal or showDebug
+            d.ended := f_mark(time, close, showDebug ? s.reason : s.state == EXPIRED ? "Expired" : "Cancelled",
+                 label.style_label_left, diagnosticColor, s.reason)
+
+var Drawing drawing = Drawing.new()
+var array<Drawing> archived = array.new<Drawing>()
+
+if barstate.isconfirmed or fillPass
+    if drawing.id != "" and drawing.id != setup.id
+        if drawing.id == previousSetup.id
+            drawing.update(previousSetup, previousTrade, time_close, false)
+            bool shouldKeep = previousSetup.state == CANCELLED ? showCancelled or showDebug : previousSetup.state == EXPIRED ? showExpired or showDebug : true
+            if showHistory and shouldKeep
+                archived.push(drawing)
+                if archived.size() > historyCount
+                    Drawing oldest = archived.shift()
+                    oldest.remove()
+            else
+                drawing.remove()
+        drawing := Drawing.new()
+    if setup.id != ""
+        bool isHiddenTerminal = not showDebug and (setup.state == CANCELLED and not showCancelled or setup.state == EXPIRED and not showExpired)
+        bool isCompleted = setup.state == IDLE or setup.state == CANCELLED or setup.state == EXPIRED
+        if isHiddenTerminal or (isCompleted and not showHistory)
+            if drawing.id != ""
+                drawing.remove()
+                drawing := Drawing.new()
+        else
+            drawing.update(setup, trade, barstate.isconfirmed ? time_close : time, true)
+
+plot(showEma ? emaValue : na, "Confirmed EMA", color.new(emaColor, lineTransparency), levelWidth, steppedFilters ? plot.style_stepline : plot.style_linebr)
+plot(showBands ? upper : na, "Upper EMA Band", color.new(longColor, lineTransparency), levelWidth, steppedFilters ? plot.style_stepline : plot.style_linebr)
+plot(showBands ? lower : na, "Lower EMA Band", color.new(shortColor, lineTransparency), levelWidth, steppedFilters ? plot.style_stepline : plot.style_linebr)
+plot(showVwap ? vwapValue : na, "Session VWAP", color.new(vwapColor, lineTransparency), levelWidth, steppedFilters ? plot.style_stepline : plot.style_linebr)
+// The original SL line and boxes show initial risk. This plot shows the modified SL from activation onward.
+bool modified = (useBreakEven or useTrail) and showStop and setup.state == IN_TRADE and trade.stop != trade.initialStop
+plot(modified ? trade.stop : na, "Managed Stop", color.new(stopColor, lineTransparency), levelWidth, plot.style_linebr)
+bgcolor(showWindows and windowsEnabled and insideNow ? color.new(windowColor, windowTransparency) : na)
+
+f_format(float value, string pattern = "#.##") =>
+    na(value) ? "—" : str.tostring(value, pattern)
+
+f_tablePosition() =>
+    switch dashboardPosition
+        "Top Left" => position.top_left
+        "Bottom Left" => position.bottom_left
+        "Bottom Right" => position.bottom_right
+        => position.top_right
+
+f_row(table panel, int row, string name, string value, color ink = na) =>
+    table.cell(panel, 0, row, name, text_color = neutralColor, text_halign = text.align_left, text_size = f_displaySize(dashboardSize))
+    table.cell(panel, 1, row, value, text_color = na(ink) ? neutralColor : ink, text_halign = text.align_left, text_size = f_displaySize(dashboardSize))
+    row + 1
+
+f_check(table panel, int row, string name, string value) =>
+    f_row(panel, row, name, value, value == "PASS" ? positiveColor : value == "FAIL" ? negativeColor : neutralColor)
+
+f_counts(int longs, int shorts) =>
+    str.tostring(longs) + " / " + str.tostring(shorts)
+
+var table dashboard = table.new(f_tablePosition(), 2, 45, bgcolor = color.new(dashboardBackground, dashboardTransparency))
+if (showDashboard or showChecklist) and (barstate.islast or barstate.islastconfirmedhistory) and decisionPass
+    int row = 0
+    bool hasSetup = setup.id != ""
+    bool activeSetup = hasSetup and setup.state != IDLE and setup.state != CANCELLED and setup.state != EXPIRED
+    string restriction = daily.restriction(activeSetup ? setup.side : 0, time_close, bar_index)
+    if restriction == NO_REASON and not activeSetup
+        string longRestriction = f_allowed(1) ? daily.restriction(1, time_close, bar_index) : "Disabled"
+        string shortRestriction = f_allowed(-1) ? daily.restriction(-1, time_close, bar_index) : "Disabled"
+        if longRestriction != NO_REASON or shortRestriction != NO_REASON
+            restriction := "L " + (longRestriction == NO_REASON ? "CLEAR" : longRestriction) +
+                 " / S " + (shortRestriction == NO_REASON ? "CLEAR" : shortRestriction)
+    if showDashboard
+        row := f_row(dashboard, row, "DEVTRADER", "Impulse Recovery", positiveColor)
+        row := f_row(dashboard, row, "Session", not f_tradeDayAllowed(time) ? "DAY DISABLED" : not windowsEnabled ? "WINDOWS OFF" : insideNow ? "ACTIVE" : "OUTSIDE",
+             insideNow ? positiveColor : neutralColor)
+        row := f_row(dashboard, row, "Direction / Model", direction + " / " + str.substring(model, 0, 1))
+        row := f_row(dashboard, row, "State", enabled ? f_stateName(setup.state) : "DISABLED")
+        row := f_row(dashboard, row, "Frozen impulse", activeSetup ? f_side(setup.side) + "   " + f_format(setup.movement) + " pts" : "—")
+        row := f_row(dashboard, row, "Ref. ATR / Move / ER", activeSetup ? f_format(setup.atr) + " / " + f_format(setup.movement / setup.atr) + "× / " + f_format(setup.efficiency) : "—")
+        row := f_row(dashboard, row, "Retracement / Zone", (activeSetup ? f_format(setup.depth) : "—") + " / " + f_format(minRetrace) + "–" + f_format(maxRetrace) + "%")
+        int setupAge = activeSetup and not na(setup.detectedBar) ? (na(setup.signalBar) ? bar_index : setup.signalBar) - setup.detectedBar : na
+        row := f_row(dashboard, row, "Setup age", f_format(setupAge, "#") + " / " + (expireSetup ? str.tostring(maxSetupBars) : "∞") + " bars")
+        float estimatedStop = not na(setup.plannedEntry) ? f_stopAt(setup.side, setup.plannedEntry, setup.absoluteStop, setup.relativeStopTicks, syminfo.mintick) : na
+        row := f_row(dashboard, row, "Est. SL / Quantity", activeSetup ? f_format(math.abs(setup.plannedEntry - estimatedStop)) + " pts / " + f_format(setup.quantity, "#") : "—")
+        float actualRR = setup.state == IN_TRADE and trade.initialRisk > 0 ? math.abs(trade.target - trade.entry) / trade.initialRisk : na
+        row := f_row(dashboard, row, "Reward / Risk", not na(actualRR) ? f_format(actualRR) : targetMode == RR ? f_format(rewardRisk) + " configured" : targetMode)
+        row := f_row(dashboard, row, "Initial risk est. / fill", (activeSetup ? f_format(setup.estimatedRisk) : "—") + " / " +
+             (setup.state == IN_TRADE ? f_format(trade.actualMoneyRisk) : "—"))
+        row := f_row(dashboard, row, "Trades today / Net", str.tostring(daily.total) + " / " + f_format(daily.net))
+        row := f_row(dashboard, row, "Daily restrictions", restriction == NO_REASON ? "CLEAR" : restriction, restriction == NO_REASON ? positiveColor : negativeColor)
+        row := f_row(dashboard, row, "Last rejection", lastRejection == "" ? "—" : lastRejection)
+        if detailedDashboard
+            row := f_row(dashboard, row, "Last exit", lastExit == "" ? "—" : lastExit)
+            row := f_row(dashboard, row, "RESEARCH", "LONG / SHORT", positiveColor)
+            row := f_row(dashboard, row, "Impulses", f_counts(longCounts.impulses, shortCounts.impulses))
+            row := f_row(dashboard, row, "Efficiency rejected", f_counts(longCounts.efficiencyRejected, shortCounts.efficiencyRejected))
+            row := f_row(dashboard, row, "Retracements", f_counts(longCounts.retracements, shortCounts.retracements))
+            row := f_row(dashboard, row, "Depth invalidations", f_counts(longCounts.depthInvalid, shortCounts.depthInvalid))
+            row := f_row(dashboard, row, "Recoveries", f_counts(longCounts.recoveries, shortCounts.recoveries))
+            row := f_row(dashboard, row, "Expired setups / orders", f_counts(longCounts.expired, shortCounts.expired))
+            row := f_row(dashboard, row, "Orders submitted", f_counts(longCounts.submitted, shortCounts.submitted))
+            row := f_row(dashboard, row, "Orders filled", f_counts(longCounts.filled, shortCounts.filled))
+            row := f_row(dashboard, row, "Orders cancelled", f_counts(longCounts.orderCancelled, shortCounts.orderCancelled))
+            row := f_row(dashboard, row, "Sizing / bracket rejected", f_counts(longCounts.riskRejected, shortCounts.riskRejected))
+            row := f_row(dashboard, row, "Blocked by daily limits", f_counts(longCounts.dailyBlocked, shortCounts.dailyBlocked))
+    if showChecklist
+        row := f_row(dashboard, row, "CONDITIONS", "STATUS", positiveColor)
+        row := f_check(dashboard, row, "Trading window", not windowsEnabled or not requireWindow ? "OFF" : insideNow and insideNext ? "PASS" : "FAIL")
+        int illustratedSide = activeSetup ? setup.side : candidateSide
+        row := f_check(dashboard, row, "Direction allowed", illustratedSide == 0 ? "WAIT" : f_allowed(illustratedSide) ? "PASS" : "FAIL")
+        string sideRestriction = daily.restriction(illustratedSide, time_close, bar_index)
+        bool anyDailyLimit = useTotalLimit or useLongLimit or useShortLimit or useWinLimit or useLossLimit or useStreakLimit or useMoneyLoss or useMoneyProfit or useCooldown
+        row := f_check(dashboard, row, "Daily limits", not anyDailyLimit ? "OFF" : sideRestriction == NO_REASON ? "PASS" : "FAIL")
+        row := f_check(dashboard, row, "Impulse size / candles", activeSetup ? "PASS" : checkSize)
+        row := f_check(dashboard, row, "Directional efficiency", not useEfficiency ? "OFF" : activeSetup ? "PASS" : checkEfficiency)
+        row := f_check(dashboard, row, "Retracement depth", model == MODEL_A ? "OFF" : not activeSetup or na(setup.depth) ? "WAIT" : f_depthPass(setup.depth, minRetrace, maxRetrace) ? "PASS" : setup.depth > maxRetrace ? "FAIL" : "WAIT")
+        row := f_check(dashboard, row, "Retracement confirmation", model == MODEL_A ? "OFF" : hasSetup and not na(setup.retracedBar) ? "PASS" : "WAIT")
+        row := f_check(dashboard, row, "Recovery confirmation", model != MODEL_B ? "OFF" : hasSetup ? setup.recoveryStatus : "WAIT")
+        row := f_check(dashboard, row, "EMA direction", not useEma ? "OFF" : activeSetup ? setup.emaStatus : lastImpulseFilter == "EMA" ? "FAIL" : "WAIT")
+        row := f_check(dashboard, row, "EMA bands", not useBands ? "OFF" : activeSetup ? setup.bandStatus : "WAIT")
+        row := f_check(dashboard, row, "Relative volume", not useVolume ? "OFF" : activeSetup ? setup.volumeStatus : lastImpulseFilter == "Volume" ? "FAIL" : "WAIT")
+        row := f_check(dashboard, row, "VWAP", not useVwap ? "OFF" : activeSetup ? setup.vwapStatus : "WAIT")
+        row := f_check(dashboard, row, "Position sizing", hasSetup ? setup.sizingStatus : "WAIT")

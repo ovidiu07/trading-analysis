@@ -26,10 +26,10 @@ indicator(
 // Input groups
 // ----------------------------------------------------------------------------
 const string GROUP_PRESET = "0 · Automatic timeframe settings"
-const string GROUP_UI = "0A · Readability & layout"
+const string GROUP_UI = "0A · Compact table & readability"
+const string GROUP_TABLES = "0B · Separate tables (optional)"
 const string GROUP_DATA = "1 · Data engine"
 const string GROUP_PROFILE = "2 · Session volume profile"
-const string GROUP_FOOTPRINT_VALUES = "2B · Footprint values"
 const string GROUP_PROFILE_STYLE = "2A · Profile colours & contrast"
 const string GROUP_FLOW = "3 · Order-flow analysis"
 const string GROUP_CANDLES = "4 · Pressure candles"
@@ -40,10 +40,16 @@ const string GROUP_ICT = "7 · ICT entry checklist"
 const string GROUP_LIQUIDITY = "7A · Liquidity sources & daily open"
 const string GROUP_ZONES = "8 · Auction references & imbalance zones"
 const int MAX_PROFILE_BINS = 2500
-const string UI_BUILD = "Session Profile 4"
+const string UI_BUILD = "Delta & Directional Bias Desk"
+const string GROUP_DIRECTIONAL_BIAS = "0C · Directional bias"
+bool showDirectionalBiasInput = input.bool(true, "Show directional bias table", tooltip = "Closed bias candles only. LONG: above rising EMA; SHORT: below falling EMA; otherwise NEUTRAL. Bias timeframe must be >= chart. Hidden hides all tables.", group = GROUP_DIRECTIONAL_BIAS)
+string biasTimeframeInput = input.timeframe("60", "Bias timeframe", tooltip = "Use a timeframe >= chart. Closed candles only; independent of delta zones.", group = GROUP_DIRECTIONAL_BIAS)
+int biasEmaLengthInput = input.int(50, "Bias EMA length", minval = 1, maxval = 500, group = GROUP_DIRECTIONAL_BIAS)
+int biasSlopeLookbackInput = input.int(3, "EMA slope lookback (bias candles)", minval = 1, maxval = 100, tooltip = "Compare confirmed EMA with this many earlier bias candles.", group = GROUP_DIRECTIONAL_BIAS)
+string directionalBiasPositionInput = input.string("Top left", "Bias table position", options = ["Top left", "Top center", "Top right", "Middle left", "Middle center", "Middle right", "Bottom left", "Bottom center", "Bottom right"], tooltip = "Choose a different position from your other visible tables.", group = GROUP_DIRECTIONAL_BIAS)
 
-string tuningModeInput = input.string("Auto by timeframe", "Parameter mode", options = ["Auto by timeframe", "Manual"], tooltip = "Auto applies conservative timeframe-specific thresholds. These are starting presets, not optimized or proven best settings. Numeric inputs below are used in Manual mode; footprint base ticks, sessions, risk and execution choices remain yours in both modes. Effective settings are shown in the checklist header tooltip.", group = GROUP_PRESET)
-string chartDetailInput = input.string("Entry focus", "Chart detail", options = ["Entry focus", "Context + entries", "Full diagnostics"], tooltip = "Entry focus limits ICT labels to qualified candidates. Context + entries adds flow events; Full diagnostics adds rejected setups. Pressure candles, source-candle imbalance labels and possible phase annotations have independent switches in groups 4, 4A and 8.", group = GROUP_PRESET)
+string tuningModeInput = input.string("Auto by timeframe", "Parameter mode", options = ["Auto by timeframe", "Manual"], tooltip = "Auto uses conservative timeframe presets, not optimized settings. Manual uses numeric inputs. Base ticks, sessions, risk and execution stay editable. Hover checklist header for effective settings.", group = GROUP_PRESET)
+string chartDetailInput = input.string("Entry focus", "Chart detail", options = ["Entry focus", "Context + entries", "Full diagnostics"], tooltip = "Entry focus: qualified ICT candidates. Context: add flow events. Diagnostics: add rejected setups. Candle/phase/imbalance displays have separate switches.", group = GROUP_PRESET)
 int entryLabelLimitInput = input.int(8, "Retained entry labels", minval = 1, maxval = 30, group = GROUP_PRESET)
 int contextHistoryBarsInput = input.int(150, "Context marker history (bars)", minval = 20, maxval = 2000, group = GROUP_PRESET)
 int manualCooldownInput = input.int(5, "Manual context cooldown (bars)", minval = 1, maxval = 100, active = tuningModeInput == "Manual", group = GROUP_PRESET)
@@ -54,10 +60,10 @@ string checklistLayoutInput = input.string("Compact", "Checklist layout", option
 string checklistSizeInput = input.string(size.normal, "Checklist text size", options = [size.small, size.normal, size.large], group = GROUP_UI)
 string entryTextSizeInput = input.string(size.small, "Entry label text size", options = [size.small, size.normal, size.large], group = GROUP_UI)
 string zoneTextInput = input.string("Diagnostics only", "Text inside zones", options = ["Diagnostics only", "Always", "Off"], tooltip = "Narrow zones cannot reliably fit text at every chart zoom. Default: keep zones clean and read the checklist/entry-label tooltip. Diagnostic text starts only after a zone spans six bars.", group = GROUP_UI)
-string badgePositionInput = input.string("Top center", "Data badge position", options = ["Top center", "Bottom center"], group = GROUP_UI)
+string badgePositionInput = input.string("Top center", "Data quality", options = ["Top left", "Top center", "Top right", "Middle left", "Middle center", "Middle right", "Bottom left", "Bottom center", "Bottom right"], inline = "tableData", tooltip = "Choose different positions for visible tables. Tables sharing an anchor cannot both display; hidden tables reserve no position.", group = GROUP_TABLES)
 string badgeSizeInput = input.string(size.small, "Data badge text size", options = [size.small, size.normal, size.large], group = GROUP_UI)
 
-string ictPanelPositionInput = input.string("Bottom right", "Checklist position", options = ["Top right", "Top left", "Bottom right", "Bottom left"], group = GROUP_UI)
+string ictPanelPositionInput = input.string("Bottom right", "ICT checklist", options = ["Top left", "Top center", "Top right", "Middle left", "Middle center", "Middle right", "Bottom left", "Bottom center", "Bottom right"], inline = "tableIct", tooltip = "Choose different positions for visible tables. Tables sharing an anchor cannot both display; hidden tables reserve no position.", group = GROUP_TABLES)
 
 
 // Data engine
@@ -94,8 +100,8 @@ bool allowSecondsInput = input.bool(
 
 // Session volume profile
 string profileSessionInput = input.session(
-     "0000-0000", "Profile session",
-     tooltip = "Only bars inside this window contribute to session pressure and the developing profile. Pressure resets at each session opening; the profile follows its separate reset setting. Align the window with the auction you trade.",
+     "0000-0000", "Profile / pressure session",
+     tooltip = "Session pressure uses this window; calendar-day pressure uses midnight to midnight in Session timezone. 0000-0000 makes them identical. Only bars inside this window contribute to the developing profile. Pressure resets at each session opening; the profile follows its separate reset setting. Align the window with the auction you trade.",
      group = GROUP_PROFILE)
 string timezoneInput = input.string(
      "Etc/UTC", "Session timezone",
@@ -118,7 +124,7 @@ float profileAtrFractionInput = input.float(
 string profileDisplayModeInput = input.string(
      "Buy / Sell Split", "Profile display",
      options = ["Total Volume", "Delta Dominance", "Buy / Sell Split"],
-     tooltip = "Total Volume gives the clearest auction shape. Delta Dominance keeps total width and colors each row by directional dominance. Buy / Sell Split is the detailed footprint-style view.",
+     tooltip = "Total Volume gives the clearest auction shape. Delta Dominance keeps total width and colors each row by directional dominance. Buy / Sell Split draws separate sell and buy histograms.",
      group = GROUP_PROFILE)
 bool showProfileHistogramInput = input.bool(true, "Show developing profile", group = GROUP_PROFILE)
 int profileOffsetInput = input.int(8, "Profile right offset (bars)", minval = 1, maxval = 100, group = GROUP_PROFILE)
@@ -160,33 +166,6 @@ color profileBuyColorInput = input.color(#112B8C, "Buy profile", group = GROUP_P
 color profileSellColorInput = input.color(#751B21, "Sell profile", group = GROUP_PROFILE_STYLE)
 color valueAreaColorInput = input.color(#FFFFFF, "Value area", group = GROUP_PROFILE)
 
-// Footprint values
-bool showFootprintValuesInput = input.bool(
-     true, "Show footprint values",
-     tooltip = "Shows the values from the same consolidated session buy/sell buckets used to draw each visible profile row.",
-     group = GROUP_FOOTPRINT_VALUES)
-string footprintValueModeInput = input.string(
-     "Sell × Buy", "Footprint value mode",
-     options = ["Sell × Buy", "Delta", "Total volume"],
-     tooltip = "Sell × Buy places classified sell volume on the left and classified buy volume on the right. Delta and Total volume show one row summary.",
-     group = GROUP_FOOTPRINT_VALUES)
-string footprintValueTextSizeInput = input.string(
-     size.small, "Footprint value text size",
-     options = [size.tiny, size.small, size.normal],
-     group = GROUP_FOOTPRINT_VALUES)
-string footprintNumberFormatInput = input.string(
-     "Compact", "Footprint number format",
-     options = ["Compact", "Full"],
-     tooltip = "Compact abbreviates large values (for example 1.2K). Full uses comma-separated values and preserves up to two fractional digits.",
-     group = GROUP_FOOTPRINT_VALUES)
-color buyValueTextColorInput = input.color(#BFDBFE, "Buy value text", group = GROUP_FOOTPRINT_VALUES)
-color sellValueTextColorInput = input.color(#FECACA, "Sell value text", group = GROUP_FOOTPRINT_VALUES)
-color neutralValueTextColorInput = input.color(#F8FAFC, "Neutral", group = GROUP_FOOTPRINT_VALUES)
-int minimumValueRowWidthInput = input.int(
-     6, "Minimum row width for values", minval = 1, maxval = 25,
-     tooltip = "Minimum width in chart bars required before row text is shown. Raise this if values overlap at your usual chart zoom.",
-     group = GROUP_FOOTPRINT_VALUES)
-
 // Order-flow analysis
 int relativeVolumeLengthInput = input.int(50, "Relative-volume length", minval = 5, maxval = 500, group = GROUP_FLOW)
 int deltaZLengthInput = input.int(50, "Delta z-score length", minval = 10, maxval = 500, group = GROUP_FLOW)
@@ -226,7 +205,7 @@ bool confirmedSignalsOnlyInput = input.bool(
 
 // Delta candle visuals
 bool showDeltaCandlesInput = input.bool(true, "Show delta candles", group = GROUP_CANDLES)
-string candleEncodingInput = input.string("Pressure body", "Candle colouring", options = ["Pressure body", "Original layout", "Legacy delta fill"], tooltip = "Original layout disables this script's candle replacements and bar colouring, preserving the chart's own candles. Pressure body colours the actual OHLC body by whole-candle classified delta, not candle direction. Colours and transparency below are independent of zone/profile colours. This is a pressure proxy, not exchange aggressor data. Legacy fill height is a gauge, NOT the price location of buying/selling.", group = GROUP_CANDLES)
+string candleEncodingInput = input.string("Pressure body", "Candle colouring", options = ["Pressure body", "Original layout", "Legacy delta fill"], tooltip = "Original layout keeps chart candles. Pressure body uses whole-candle delta, not price direction; colours/opacity are independent of zones. Proxy, not aggressor data. Legacy fill height is a gauge, not execution price.", group = GROUP_CANDLES)
 color pressureBuyColorInput = input.color(#008C60, "Pressure buy body", group = GROUP_CANDLES)
 color pressureSellColorInput = input.color(#D92D42, "Pressure sell body", group = GROUP_CANDLES)
 color pressureNeutralColorInput = input.color(#808080, "Pressure neutral / unavailable body", group = GROUP_CANDLES)
@@ -236,7 +215,7 @@ int pressureStrongTransparencyInput = input.int(0, "Strong body transparency", m
 int pressureDirectionalTransparencyInput = input.int(10, "Directional body transparency", minval = 0, maxval = 100, group = GROUP_CANDLES)
 int pressureWeakTransparencyInput = input.int(35, "Weak bias body transparency", minval = 0, maxval = 100, tooltip = "Visibility only: making a weak bias darker does not qualify it as strong pressure. Read the closed-candle classification.", group = GROUP_CANDLES)
 int pressureNeutralTransparencyInput = input.int(55, "Neutral / unavailable transparency", minval = 0, maxval = 100, group = GROUP_CANDLES)
-bool showFlowReadoutInput = input.bool(true, "Pressure legend & last closed candle", group = GROUP_CANDLES)
+bool showFlowReadoutInput = input.bool(true, "Show pressure legend", inline = "tableLegend", group = GROUP_TABLES)
 string deltaFillModeInput = input.string(
      "Full body", "Delta fill mode",
      options = ["Full body", "Half body"],
@@ -262,7 +241,7 @@ color positiveDeltaColorInput = input.color(#41A549, "Positive delta", group = G
 color negativeDeltaColorInput = input.color(#F03542, "Negative delta", group = GROUP_CANDLES)
 color neutralDeltaColorInput = input.color(#FFFFFF, "Neutral delta", group = GROUP_CANDLES)
 
-bool showPhasesInput = input.bool(true, "Show possible auction phases", tooltip = "Research heuristic, not observed inventory or a confirmed Wyckoff phase. Requires a compact range, low net progress, native footprint coverage, participation and repeated absorption-like candles at one range edge. Recognition is at candle close; no labels are backdated. These annotations do not change ICT entry qualification.", group = GROUP_PHASE)
+bool showPhasesInput = input.bool(true, "Show possible auction phases", tooltip = "Heuristic, not confirmed inventory/Wyckoff. Needs compact range, low net progress, native coverage, participation and repeated edge absorption-like candles. Recognized at close; no backdating or ICT filtering.", group = GROUP_PHASE)
 int phaseWindowInput = input.int(20, "Manual range window (bars)", minval = 6, maxval = 100, active = tuningModeInput == "Manual", group = GROUP_PHASE)
 float phaseWidthAtrInput = input.float(3.0, "Maximum range width / ATR", minval = 0.5, maxval = 10, step = 0.25, group = GROUP_PHASE)
 float phaseEfficiencyInput = input.float(0.30, "Maximum net progress / travelled distance", minval = 0.05, maxval = 0.75, step = 0.05, group = GROUP_PHASE)
@@ -285,12 +264,9 @@ bool showStackedImbalanceInput = input.bool(true, "Stacked imbalance", group = G
 bool showDivergenceInput = input.bool(true, "CVD divergence", group = GROUP_LEVELS)
 
 // Dashboard
-bool showDashboardInput = input.bool(false, "Show dashboard", group = GROUP_DASHBOARD)
+bool showDashboardInput = input.bool(false, "Show pressure dashboard", inline = "tableDashboard", group = GROUP_TABLES)
 bool showDashboardContextInput = input.bool(true, "Show context row", group = GROUP_DASHBOARD)
-string dashboardPositionInput = input.string(
-     "Top right", "Position",
-     options = ["Top right", "Top left", "Bottom right", "Bottom left"],
-     group = GROUP_DASHBOARD)
+string dashboardPositionInput = input.string("Top right", "", options = ["Top left", "Top center", "Top right", "Middle left", "Middle center", "Middle right", "Bottom left", "Bottom center", "Bottom right"], inline = "tableDashboard", tooltip = "Choose different positions for visible tables. Tables sharing an anchor cannot both display; hidden tables reserve no position.", group = GROUP_TABLES)
 string dashboardSizeInput = input.string(
      size.small, "Text size",
      options = [size.tiny, size.small, size.normal, size.large],
@@ -301,7 +277,7 @@ color dashboardTextInput = input.color(#CBD5E1, "Text", group = GROUP_DASHBOARD)
 color profilePocColor = adaptivePocColorInput ? chart.fg_color : pocColorInput
 
 // These are explicit, testable setup definitions, not a probability model.
-bool enableIctInput = input.bool(true, "Enable ICT checklist", group = GROUP_ICT)
+bool enableIctInput = input.bool(true, "Enable ICT engine", tooltip = "Runs ICT analysis and alerts. To hide only the table, use the ICT checklist checkbox in Table layout.", group = GROUP_ICT)
 string ictModeInput = input.string("Reversal", "Setup model", options = ["Reversal", "Continuation"], group = GROUP_ICT)
 string ictExecutionInput = input.string("Limit at FVG", "Entry assessment", options = ["Limit at FVG", "Confirmed retest"], tooltip = "Limit: qualification is frozen at the FVG confirmation, before any later touch. Confirmed retest: qualification is assessed at the retest close; that close is a reference, not a guaranteed fill. No orders are placed.", group = GROUP_ICT)
 int ictSwingInput = input.int(3, "Confirmed swing strength", minval = 2, maxval = 20, tooltip = "Structure uses pivots only after this many right-hand bars. Continuation requires higher highs/higher lows or lower highs/lower lows on the chart timeframe. This is not an HTF bias filter.", active = tuningModeInput == "Manual", group = GROUP_ICT)
@@ -324,9 +300,9 @@ string liqLondonTimezoneInput = input.string("Europe/London", "London range time
 bool liqNewYorkInput = input.bool(true, "Completed New York range", group = GROUP_LIQUIDITY)
 string liqNewYorkSessionInput = input.session("0930-1600", "New York range hours", group = GROUP_LIQUIDITY)
 string liqNewYorkTimezoneInput = input.string("America/New_York", "New York range timezone", tooltip = "These are configurable research windows, not automatic exchange sessions. Use IANA timezones for local daylight-saving changes. Only completed ranges with observed, aligned chart coverage are eligible.", group = GROUP_LIQUIDITY)
-string liqDailyOpenInput = input.string("Context only", "Daily open role", options = ["Context only", "Reclaim trigger", "Off"], tooltip = "Daily open is a price reference, not evidence of resting stops. Context shows above/below. Reclaim trigger explicitly allows one penetration-and-reclaim from each side per day in Combined mode; it still requires structure, displacement/FVG and enabled filters.", group = GROUP_LIQUIDITY)
+string liqDailyOpenInput = input.string("Context only", "Daily open role", options = ["Context only", "Reclaim trigger", "Off"], tooltip = "Context: above/below daily open. Combined-mode reclaim: one penetration/reclaim per side/day; structure, FVG/displacement and filters still required. Not proof of resting stops.", group = GROUP_LIQUIDITY)
 string liqDailyTimezoneInput = input.string("America/New_York", "Daily open timezone", tooltip = "Calendar-midnight open in this timezone, taken from the first observed chart bar after the day boundary. Missing opening history or a candle straddling midnight makes it unavailable. It is not necessarily the exchange daily-candle open.", group = GROUP_LIQUIDITY)
-string ictLocationPolicyInput = input.string("By liquidity source", "Reversal location rule", options = ["By liquidity source", "Prior value for every sweep"], tooltip = "By source: previous configured-session sweeps use prior VA reclaim; local sessions, swings, EQH/EQL and daily-open reclaims require the planned entry in discount (long) / premium (short) of the frozen sweep-extreme to opposing-structure range. Strict prior value retains the old rule for every source.", group = GROUP_LIQUIDITY)
+string ictLocationPolicyInput = input.string("By liquidity source", "Reversal location rule", options = ["By liquidity source", "Prior value for every sweep"], tooltip = "By source: prior-session sweep requires prior VA reclaim; local/swing/EQ/daily-open requires discount for long or premium for short in frozen sweep-to-opposing-structure range. Strict prior value applies VA to all.", group = GROUP_LIQUIDITY)
 string ictTargetInput = input.string("Nearest opposing liquidity", "Target reference model", options = ["Nearest opposing liquidity", "Previous session extreme"], tooltip = "Nearest selects the closest enabled, unswept opposing high/low beyond the entire FVG confirmation candle, never a farther target to manufacture R. Daily open is excluded. The chosen target freezes with the candidate.", group = GROUP_LIQUIDITY)
 int ictSweepAgeInput = input.int(12, "Maximum sweep-to-break bars", minval = 1, maxval = 100, active = tuningModeInput == "Manual", group = GROUP_ICT)
 int ictBreakAgeInput = input.int(3, "Maximum break-to-FVG bars", minval = 1, maxval = 20, active = tuningModeInput == "Manual", group = GROUP_ICT)
@@ -350,8 +326,8 @@ bool showIctMarksInput = input.bool(true, "Show setup and lifecycle labels", gro
 int recentPressureInput = input.int(5, "Recent pressure window (bars)", minval = 2, maxval = 30, group = GROUP_ICT)
 bool showPriorValueInput = input.bool(true, "Show previous profile VAH / VAL", group = GROUP_ZONES)
 bool showImbalanceZonesInput = input.bool(true, "Show imbalance zones", group = GROUP_ZONES)
-string imbalanceDisplayInput = input.string("At source candle", "Imbalance presentation", options = ["At source candle", "Extended zones"], tooltip = "Default: a short price band on the originating candle, with BUY/SELL IMB, consecutive row count and a hover explanation. Shows native stacked evidence even in Entry focus. Extended zones restores lifecycle projections. Neither is an entry signal or proof of resting orders.", group = GROUP_ZONES)
-string imbalanceDensityInput = input.string("Clean", "Imbalance density", options = ["Clean", "All qualifying stacks"], tooltip = "Clean requires candle participation, suppresses nearby same-side repetitions and counts them on the original mark. All qualifying stacks shows each native stack allowed by row/share thresholds. Both use the visible limit below. This only changes drawings, never raw ICT stack eligibility.", group = GROUP_ZONES)
+string imbalanceDisplayInput = input.string("At source candle", "Imbalance presentation", options = ["At source candle", "Extended zones"], tooltip = "Source candle: short band with side, stacked rows and hover detail, including Entry focus. Extended zones: lifecycle projections. Not entry signals or proof of resting orders.", group = GROUP_ZONES)
+string imbalanceDensityInput = input.string("Clean", "Imbalance density", options = ["Clean", "All qualifying stacks"], tooltip = "Clean requires participation and counts nearby same-side repeats on the first mark. All qualifying stacks uses row/share thresholds. Both respect visible limit; raw ICT eligibility unchanged.", group = GROUP_ZONES)
 int imbalanceVisibleLimitInput = input.int(4, "Maximum visible imbalance marks", minval = 1, maxval = 12, group = GROUP_ZONES)
 int imbalanceRepeatBarsInput = input.int(10, "Nearby repeat window (bars)", minval = 1, maxval = 100, group = GROUP_ZONES)
 float imbalanceNearbyAtrInput = input.float(0.25, "Nearby price gap / ATR", minval = 0, maxval = 2, step = 0.05, tooltip = "Same-side marks count as nearby when they overlap by at least half the smaller band, or their price gap is within this ATR fraction. The first source band keeps its original prices; no combined volume or enlarged price zone is fabricated.", group = GROUP_ZONES)
@@ -359,15 +335,14 @@ bool showInactiveImbalanceInput = input.bool(false, "Keep invalid / expired imba
 int zoneLimitInput = input.int(12, "Analytical imbalance history (stacks)", minval = 2, maxval = 30, tooltip = "Raw references retained for ICT checks. Separate from Maximum visible imbalance marks. Auto outside Full diagnostics retains four analytical stacks.", active = tuningModeInput == "Manual" or chartDetailInput == "Full diagnostics", group = GROUP_ZONES)
 int zoneExpiryInput = input.int(60, "Imbalance zone expiry (bars)", minval = 3, maxval = 500, active = tuningModeInput == "Manual", group = GROUP_ZONES)
 float minimumStackShareInput = input.float(5, "Minimum stack share of candle volume (%)", minval = 0, maxval = 100, step = 1, active = tuningModeInput == "Manual", group = GROUP_ZONES)
-bool showQualityBadgeInput = input.bool(true, "Always show data-quality badge", group = GROUP_ZONES)
+bool showQualityBadgeInput = input.bool(true, "", inline = "tableData", group = GROUP_TABLES)
 
 // Append new inputs to preserve saved TradingView input IDs on existing charts.
-string profileColourModeInput = input.string("Exact picker colours", "Profile colour rendering", options = ["Exact picker colours", "Value-area shading", "Legacy gradient + shading"], tooltip = "Exact uses your colour pickers unchanged, including their opacity. Choose 100% opacity in the picker for an exact solid colour over other drawings. Shading overrides picker opacity with the two transparency inputs. Legacy also blends buy/sell hues in Delta Dominance. None of these settings changes volume or signals.", group = GROUP_PROFILE_STYLE)
+string profileColourModeInput = input.string("Exact picker colours", "Profile colour rendering", options = ["Exact picker colours", "Value-area shading", "Legacy gradient + shading"], tooltip = "Exact preserves picker colour/opacity (100% for solid). Shading uses transparency inputs. Legacy also blends Delta Dominance hues. Display only.", group = GROUP_PROFILE_STYLE)
 float profileNeutralPercentInput = input.float(0.0, "Neutral row delta (%)", minval = 0.0, maxval = 25.0, step = 0.5, tooltip = "Delta Dominance only: rows at or below this absolute delta percentage use Neutral profile. Zero means only equal buy/sell rows are neutral. This display threshold does not affect trading checks.", active = profileDisplayModeInput == "Delta Dominance", group = GROUP_PROFILE_STYLE)
 bool showProfileLegendInput = input.bool(true, "Show profile key / data details", tooltip = "A compact key above the profile identifies the display and value mode. Hover for row consolidation and data coverage. This is a session aggregate, not a footprint on each candle.", group = GROUP_PROFILE_STYLE)
 string profileLevelTextSizeInput = input.string(size.small, "Auction label text size", options = [size.tiny, size.small, size.normal], group = GROUP_PROFILE_STYLE)
 color profileNeutralColorInput = input.color(#808080, "Neutral profile", group = GROUP_PROFILE_STYLE)
-bool profileAutoTextContrastInput = input.bool(true, "Automatic value text contrast", tooltip = "Uses black or white text against the rendered row fill. Turn off to use the three value text colours above. Transparent fills are estimated against the chart background; overlapping drawings can still affect contrast.", group = GROUP_FOOTPRINT_VALUES)
 
 // Input defaults must be constant in Pine. Effective simple values are recomputed
 // when the chart timeframe changes; the native request never receives a series row size.
@@ -403,17 +378,72 @@ simple int retainedIctLabels = fullDiagnostics ? 80 : entryLabelLimitInput
 string effectiveSettingsText = (automaticTuning ? "AUTO · " + presetName : "MANUAL") + " · " + chartDetailInput + "\nRVOL ≥ " + str.tostring(minimumRelativeVolumeEffective, "#.0") + "× · Delta extreme " + str.tostring(extremeDeltaPercentEffective, "#") + "% · Stack " + str.tostring(stackedRowsEffective) + " rows / " + str.tostring(imbalancePercentEffective, "#") + "%\nSwing " + str.tostring(ictSwingEffective) + " bars · Displacement " + str.tostring(ictBodyAtrEffective, "#.0") + " ATR · FVG expiry " + str.tostring(ictExpiryEffective) + " bars\nFootprint row " + str.tostring(rowTicksEffective) + " ticks · Stack share " + str.tostring(minimumStackShareEffective, "#") + "% · Minimum gap " + str.tostring(minimumGapAtr, "#.00") + " ATR (and tick minimum)"
 
 // Session profile is independent of candle-native order flow. Append input IDs.
-string sessionEngineInput = input.string("Fixed 1m estimate", "Session profile engine", options = ["Fixed 1m estimate", "Legacy chart footprint"], tooltip = "Fixed 1m uses CLOSED standard 1-minute OHLCV on every supported chart (time-based intraday, 1 minute or higher). Volume is spread uniformly over each minute range; up/down follows close versus open. This is an estimate, NOT bid/ask volume. Legacy retains chart-footprint profiles and WILL vary with chart timeframe. Native candle flow is unchanged.", group = GROUP_PROFILE)
-int fixedProfileTicksInput = input.int(100, "Fixed profile row size (ticks)", minval = 1, maxval = 100000, tooltip = "Independent of Auto presets and chart ATR. Same symbol, session, row size, value-area rule and available 1m history are required for matching levels. 100 ticks = 1 point if minimum tick is 0.01; adjust for your instrument. Row-cap failure is flagged.", group = GROUP_PROFILE)
+string sessionEngineInput = input.string("Fixed 1m estimate", "Session profile engine", options = ["Fixed 1m estimate", "Legacy chart footprint"], tooltip = "Fixed 1m: closed standard 1m OHLCV, on intraday charts >=1m. Volume spread across range; side from close/open. Estimate, not bid/ask. Legacy footprint profile varies by chart timeframe. Native candle flow unchanged.", group = GROUP_PROFILE)
+int fixedProfileTicksInput = input.int(100, "Fixed profile row size (ticks)", minval = 1, maxval = 100000, tooltip = "Independent of Auto/ATR. Matching levels need same symbol, session, row size, VA rule and 1m history. At tick 0.01, 100 ticks = 1 point. Row-cap failure flagged.", group = GROUP_PROFILE)
 bool showBuyImbalanceLabelsInput = input.bool(true, "Show BUY IMB labels", tooltip = "Text labels only. Bands, analytical evidence and alerts remain controlled separately.", group = GROUP_ZONES)
 bool showSellImbalanceLabelsInput = input.bool(true, "Show SELL IMB labels", tooltip = "Text labels only. Bands, analytical evidence and alerts remain controlled separately.", group = GROUP_ZONES)
 bool showSessionVwapInput = input.bool(false, "Show session VWAP reference", tooltip = "Fixed 1m engine only. Sum of closed 1m HLC3 × volume / volume, reset at configured session open. This is separate from the binned profile mean.", group = GROUP_ZONES)
 bool showSessionOpenInput = input.bool(false, "Show configured session open", group = GROUP_ZONES)
 bool showInitialBalanceInput = input.bool(false, "Show completed Initial Balance H/L", tooltip = "Fixed 1m engine only. First N minutes from the configured session start; freezes once complete. Configure the session opening to the auction you trade. A midnight session means a midnight IB, not the cash-market opening.", group = GROUP_ZONES)
 int initialBalanceMinutesInput = input.int(60, "Initial Balance duration (minutes)", minval = 1, maxval = 240, group = GROUP_ZONES)
-bool showProfileAuditInput = input.bool(false, "Show profile audit table", tooltip = "Current/prior levels, 1m sample count, total volume, grid and data status. Compare at the SAME closed minute, preferably with Replay. Developing values change as new minutes close.", group = GROUP_PROFILE)
+bool showProfileAuditInput = input.bool(false, "Show profile audit", tooltip = "Current/prior levels, 1m sample count, total volume, grid and data status. Compare at the SAME closed minute, preferably with Replay. Developing values change as new minutes close.", inline = "tableAudit", group = GROUP_TABLES)
 simple bool fixedProfileEngine = sessionEngineInput == "Fixed 1m estimate"
 simple bool fixedProfileSupported = chart.is_standard and timeframe.isintraday and timeframe.in_seconds() >= 60
+
+// Pressure Zones has its own inputs and uses the existing native request only.
+const string GROUP_PRESSURE_ZONE_GENERAL = "Pressure Zones — General"
+const string GROUP_PRESSURE_ZONE_COLORS = "Pressure Zones — Colors"
+const string GROUP_PRESSURE_ZONE_DATA = "Pressure Zones — Volume Data"
+const string GROUP_PRESSURE_ZONE_LABELS = "Pressure Zones — Labels"
+const string GROUP_PRESSURE_ZONE_DIVERGENCE = "Pressure Zones — Divergence"
+const string GROUP_PRESSURE_ZONE_CONTEXT = "Pressure Zones — Interpretation"
+// Leave room for 400 profile boxes, 12 imbalances, 6 phases and 1 FVG,
+// including transient allocations before the existing modules prune their arrays.
+const int MAX_PRESSURE_ZONES = 50
+bool showPressureZonesInput = input.bool(true, "Enable Pressure Zones", tooltip = "Uses native TradingView footprints on standard intraday charts. The indicator's existing footprint request requires Premium or Ultimate even when Pressure Zones are off.", group = GROUP_PRESSURE_ZONE_GENERAL)
+string pressureZoneTimeframeInput = input.timeframe("15", "Delta zone period", options = ["1", "3", "5", "10", "15", "20", "30", "60", "120", "240"], tooltip = "Clock-aligned minutes per zone. Chart must be >=1m and divide zone period exactly (e.g. 5m into 10m). Context: last 3 closed zones. VWAP slope: one hour.", group = GROUP_PRESSURE_ZONE_GENERAL)
+int pressureZoneSeconds = timeframe.in_seconds(pressureZoneTimeframeInput)
+int pressureZoneMs = pressureZoneSeconds * 1000
+string pressureZonePeriodText = pressureZoneTimeframeInput + "m"
+int pressureZoneLimitInput = input.int(5, "Visible delta zones", minval = 1, maxval = MAX_PRESSURE_ZONES, tooltip = "Controls both boxes and badges. Analysis always retains the last three windows. Missing or partial windows never qualify a scenario.", group = GROUP_PRESSURE_ZONE_GENERAL)
+bool showDevelopingPressureZoneInput = input.bool(false, "Show Developing Zone", tooltip = "The dashed preview can include the open candle. Its fill is lighter and its border remains visible when completed borders are hidden.", group = GROUP_PRESSURE_ZONE_GENERAL)
+string pressureZoneResetInput = input.string("Trading Day", "Zone Reset", options = ["Trading Day", "Selected Trading Session"], tooltip = "Trading Day follows the symbol's trading day. Selected Trading Session uses whole candles within Profile session and Session timezone. Grouping starts after the first observed boundary and drops any short group at the next boundary.", group = GROUP_PRESSURE_ZONE_GENERAL)
+float pressureZoneDominanceInput = input.float(5.0, "Minimum Dominance %", minval = 0.1, maxval = 100.0, step = 0.1, group = GROUP_PRESSURE_ZONE_GENERAL)
+
+color pressureZoneBuyColorInput = input.color(color.green, "Buyer Pressure Color", group = GROUP_PRESSURE_ZONE_COLORS)
+color pressureZoneSellColorInput = input.color(color.red, "Seller Pressure Color", group = GROUP_PRESSURE_ZONE_COLORS)
+color pressureZoneNeutralColorInput = input.color(color.gray, "Neutral Pressure Color", group = GROUP_PRESSURE_ZONE_COLORS)
+int pressureZoneTransparencyInput = input.int(85, "Zone Transparency", minval = 0, maxval = 100, group = GROUP_PRESSURE_ZONE_COLORS)
+int pressureZoneBorderTransparencyInput = input.int(100, "Border Transparency", minval = 0, maxval = 100, group = GROUP_PRESSURE_ZONE_COLORS)
+
+string pressureZoneCvdResetInput = input.string("Trading Day", "CVD Reset", options = ["Trading Day", "Selected Trading Session"], tooltip = "Native intrabar price-classified volume; CFD volume may be broker-specific. CVD needs an observed reset; missing/invalid footprint invalidates it until next reset.", group = GROUP_PRESSURE_ZONE_DATA)
+
+bool showPressureZoneLabelsInput = input.bool(true, "Show delta / divergence badges", tooltip = "Signed Δ% only; green bullish mismatch, red bearish, otherwise Badge text color. Delta vs close-open signs; possible absorption, not proof. Fill follows delta.", group = GROUP_PRESSURE_ZONE_LABELS)
+color pressureZoneTextColorInput = input.color(color.white, "Badge text color", group = GROUP_PRESSURE_ZONE_LABELS)
+color pressureZoneLabelBackgroundInput = input.color(#111827, "Badge background", group = GROUP_PRESSURE_ZONE_LABELS)
+string pressureZoneTextSizeInput = input.string(size.normal, "Badge text size", options = [size.tiny, size.small, size.normal, size.large], group = GROUP_PRESSURE_ZONE_LABELS)
+string pressureZoneLabelPositionInput = input.string("Alternating", "Badge position", options = ["Alternating", "Above Zone", "Below Zone"], group = GROUP_PRESSURE_ZONE_LABELS)
+int pressureZoneLabelOffsetInput = input.int(5, "Label Offset in Ticks", minval = 1, maxval = 1000, group = GROUP_PRESSURE_ZONE_LABELS)
+float pressureZoneLabelAtrInput = input.float(0.75, "Badge spacing / ATR", minval = 0, maxval = 10, step = 0.25, group = GROUP_PRESSURE_ZONE_LABELS)
+float pressureVwapFlatTicksInput = input.float(2, "VWAP flat tolerance (ticks)", minval = 0, step = 1, tooltip = "1m HLC3-volume session VWAP, sampled at zone close. One-hour change must exceed tolerance. Needs observed session start and valid volume. Uses Profile hours/timezone.", group = GROUP_PRESSURE_ZONE_CONTEXT)
+
+bool showCvdConfirmationTimeInput = input.bool(true, "Mark swing confirmation time", tooltip = "Adds up to three labels on the actual confirmation candles. Existing pivot circles and strategy exports are unchanged. Missing or mixed native session data cannot qualify these new labels.", group = GROUP_PRESSURE_ZONE_DIVERGENCE)
+
+bool showPressureContextInput = input.bool(true, "Show Flow Context", inline = "tableContext", group = GROUP_TABLES)
+string pressureContextPositionInput = input.string("Middle left", "", options = ["Top left", "Top center", "Top right", "Middle left", "Middle center", "Middle right", "Bottom left", "Bottom center", "Bottom right"], inline = "tableContext", tooltip = "Requires Enable Pressure Zones. Choose different positions for visible tables. Tables sharing an anchor cannot both display; hidden tables reserve no position.", group = GROUP_TABLES)
+string pressureContextSizeInput = input.string(size.small, "Context text size", options = [size.tiny, size.small, size.normal], group = GROUP_PRESSURE_ZONE_CONTEXT)
+// Independent table controls.
+bool showIctPanelInput = input.bool(true, "", inline = "tableIct", tooltip = "Display only; hiding this table does not stop the ICT engine or alerts.", group = GROUP_TABLES)
+string flowReadoutPositionInput = input.string("Bottom center", "", options = ["Top left", "Top center", "Top right", "Middle left", "Middle center", "Middle right", "Bottom left", "Bottom center", "Bottom right"], inline = "tableLegend", tooltip = "Choose different positions for visible tables. Tables sharing an anchor cannot both display; hidden tables reserve no position.", group = GROUP_TABLES)
+string profileAuditPositionInput = input.string("Bottom left", "", options = ["Top left", "Top center", "Top right", "Middle left", "Middle center", "Middle right", "Bottom left", "Bottom center", "Bottom right"], inline = "tableAudit", tooltip = "Choose different positions for visible tables. Tables sharing an anchor cannot both display; hidden tables reserve no position.", group = GROUP_TABLES)
+
+// Display-only controls.
+string tableViewInput = input.string("Bias only", "Table view", options = ["Bias only", "Overview", "Pressure", "Flow Context", "ICT checklist", "Profile audit", "Separate tables", "Hidden"], tooltip = "Bias only: main table off. Overview/detail: main table on. Separate tables: group 0B. Hidden: all tables off. Calculations/alerts continue.", group = GROUP_UI)
+string deskPositionInput = input.string("Top right", "Main table position", options = ["Top left", "Top center", "Top right", "Middle left", "Middle center", "Middle right", "Bottom left", "Bottom center", "Bottom right"], group = GROUP_UI)
+string deskSizeInput = input.string(size.small, "Main table text size", options = [size.tiny, size.small, size.normal], group = GROUP_UI)
+int deskWidthInput = input.int(30, "Table width (% of chart)", minval = 20, maxval = 60, tooltip = "Explicit width prevents text stretching across the chart. Trade explanations wrap in full; other readings stay compact. Increase width or reduce text size on narrow screens.", group = GROUP_UI)
+bool separateTables = tableViewInput == "Separate tables"
+bool singleTable = not separateTables and tableViewInput != "Hidden" and tableViewInput != "Bias only"
 
 // Bounded price references; side +1 = highs, -1 = lows. A daily open has one of each.
 type LiquidityLevel
@@ -511,25 +541,11 @@ format_price(float value) =>
 format_volume(float value) =>
     na(value) ? "—" : str.tostring(value, format.volume)
 
-format_footprint_value(float value, string numberFormat) =>
-    na(value) ? "" : numberFormat == "Compact" ? str.tostring(value, format.volume) : str.tostring(value, "#,###.##")
-
-format_signed_footprint_value(float value, string numberFormat) =>
-    na(value) ? "" : (value > 0 ? "+" : "") + format_footprint_value(value, numberFormat)
-
 profile_fill(color selected, string rendering, int transparency) =>
     rendering == "Exact picker colours" ? selected : color.new(selected, transparency)
 
 profile_dominance_colour(float ratio, float neutralPercent, string rendering, color buyColour, color sellColour, color neutralColour) =>
     math.abs(ratio) * 100.0 <= neutralPercent ? neutralColour : rendering == "Legacy gradient + shading" ? color.from_gradient(ratio, -1.0, 1.0, sellColour, buyColour) : ratio > 0 ? buyColour : sellColour
-
-profile_text_colour(color fill, color customColour, bool automatic) =>
-    float opacity = 1.0 - color.t(fill) / 100.0
-    float red = color.r(fill) * opacity + color.r(chart.bg_color) * (1.0 - opacity)
-    float green = color.g(fill) * opacity + color.g(chart.bg_color) * (1.0 - opacity)
-    float blue = color.b(fill) * opacity + color.b(chart.bg_color) * (1.0 - opacity)
-    float luminance = 0.299 * red + 0.587 * green + 0.114 * blue
-    automatic ? (luminance >= 150 ? color.black : color.white) : customColour
 
 format_signed_volume(float value) =>
     na(value) ? "—" : (value > 0 ? "+" : "") + str.tostring(value, format.volume)
@@ -635,8 +651,13 @@ phase_end(bool dataReady, bool sessionReset, int age, int maximumAge, float last
 
 resolve_dashboard_position(string selection) =>
     selection == "Top left" ? position.top_left :
-     selection == "Bottom right" ? position.bottom_right :
-     selection == "Bottom left" ? position.bottom_left : position.top_right
+     selection == "Top center" ? position.top_center :
+     selection == "Top right" ? position.top_right :
+     selection == "Middle left" ? position.middle_left :
+     selection == "Middle center" ? position.middle_center :
+     selection == "Middle right" ? position.middle_right :
+     selection == "Bottom left" ? position.bottom_left :
+     selection == "Bottom center" ? position.bottom_center : position.bottom_right
 
 profile_add(
      map<int, float> buyMap,
@@ -780,51 +801,50 @@ fixed_publish(FixedProfile state, map<int, float> buys, map<int, float> sells, f
     state.published := true
 
 fixed_ingest(FixedProfile state, map<int, float> buys, map<int, float> sells, int stamp, int closing, float o, float h, float l, float c, float v, int sid, int pid, bool inside, int ending, float step, float va, int ibMinutes, string resetMode) =>
-    // Rollback restores state and maps before each realtime chart update; replay
-    // the closed-minute array from that snapshot. Never use varip or chart volume.
+    // Publish the old period before ingestion, or the completed session after it.
+    // A single publication call avoids cloning the full profile-statistics scope.
     if na(state.lastTime) or stamp > state.lastTime
-        if inside
-            if na(state.periodId) or pid != state.periodId
-                if not na(state.periodId) and not state.published
-                    fixed_publish(state, buys, sells, step, va, stamp)
-                buys.clear()
-                sells.clear()
-                state.incomplete := na(state.lastTime) or state.lastTime >= pid
-                state.capped := false
-                state.samples := 0
-                state.published := false
-                state.periodId := pid
-            if na(state.sessionId) or sid != state.sessionId
-                state.referenceComplete := not na(state.lastTime) and state.lastTime < sid
-                state.sessionId := sid
-                state.sessionEnd := ending
-                state.sessionOpen := o
-                state.pv := 0.0
-                state.v := 0.0
-                state.ibHigh := na
-                state.ibLow := na
-                state.ibReady := false
-            bool valid = not na(v) and v >= 0 and not na(h) and not na(l) and h >= l and not na(o) and not na(c)
-            if valid
-                state.samples += 1
-                if v > 0
-                    bool accepted = profile_add_range(buys, sells, l, h, step, c >= o ? v : 0.0, c < o ? v : 0.0)
-                    state.capped := state.capped or not accepted
-                    state.pv += (h + l + c) / 3.0 * v
-                    state.v += v
-                if stamp < sid + ibMinutes * 60000
-                    state.ibHigh := na(state.ibHigh) ? h : math.max(state.ibHigh, h)
-                    state.ibLow := na(state.ibLow) ? l : math.min(state.ibLow, l)
-                state.ibReady := state.referenceComplete and closing >= sid + ibMinutes * 60000 and not na(state.ibHigh)
-            else
-                state.incomplete := true
-                state.referenceComplete := false
-            // Session-only may finalize at its actual end. Calendar profiles must
-            // never publish at the end of the overnight segment before midnight.
-            if resetMode == "Session only" and closing >= ending and not state.published
-                fixed_publish(state, buys, sells, step, va, closing)
-        else if resetMode == "Session only" and not state.published and not na(state.periodId) and stamp >= state.sessionEnd
-            fixed_publish(state, buys, sells, step, va, stamp)
+        for phase = 0 to 1
+            bool before = phase == 0
+            bool changed = inside and (na(state.periodId) or pid != state.periodId)
+            bool publishBefore = not state.published and not na(state.periodId) and (changed or (not inside and resetMode == "Session only" and stamp >= state.sessionEnd))
+            bool publishAfter = inside and resetMode == "Session only" and closing >= ending and not state.published
+            if before ? publishBefore : publishAfter
+                fixed_publish(state, buys, sells, step, va, before ? stamp : closing)
+            if before and inside
+                if na(state.periodId) or pid != state.periodId
+                    buys.clear()
+                    sells.clear()
+                    state.incomplete := na(state.lastTime) or state.lastTime >= pid
+                    state.capped := false
+                    state.samples := 0
+                    state.published := false
+                    state.periodId := pid
+                if na(state.sessionId) or sid != state.sessionId
+                    state.referenceComplete := not na(state.lastTime) and state.lastTime < sid
+                    state.sessionId := sid
+                    state.sessionEnd := ending
+                    state.sessionOpen := o
+                    state.pv := 0.0
+                    state.v := 0.0
+                    state.ibHigh := na
+                    state.ibLow := na
+                    state.ibReady := false
+                bool valid = not na(v) and v >= 0 and not na(h) and not na(l) and h >= l and not na(o) and not na(c)
+                if valid
+                    state.samples += 1
+                    if v > 0
+                        bool accepted = profile_add_range(buys, sells, l, h, step, c >= o ? v : 0.0, c < o ? v : 0.0)
+                        state.capped := state.capped or not accepted
+                        state.pv += (h + l + c) / 3.0 * v
+                        state.v += v
+                    if stamp < sid + ibMinutes * 60000
+                        state.ibHigh := na(state.ibHigh) ? h : math.max(state.ibHigh, h)
+                        state.ibLow := na(state.ibLow) ? l : math.min(state.ibLow, l)
+                    state.ibReady := state.referenceComplete and closing >= sid + ibMinutes * 60000 and not na(state.ibHigh)
+                else
+                    state.incomplete := true
+                    state.referenceComplete := false
         state.lastTime := stamp
     state.samples
 
@@ -832,6 +852,10 @@ clear_profile_boxes(array<box> boxes) =>
     while boxes.size() > 0
         box.delete(boxes.pop())
     boxes.size()
+
+// Shared constructor for informational chart labels (all use bar-index coordinates).
+info_label(int x, float y, string caption, string style, color background, color foreground, string textSize, string detail) =>
+    label.new(x, y, caption, xloc = xloc.bar_index, style = style, color = background, textcolor = foreground, size = textSize, tooltip = detail)
 
 // Bound table width by wrapping at word boundaries; retain full wording in tooltips.
 // Complete relative to the chart feed: observe the boundary from an earlier bar.
@@ -858,67 +882,32 @@ wrap_panel_text(string value, int columns) =>
 filter_read(bool enabled, bool hasCandidate, bool passed) =>
     not enabled ? "OFF" : not hasCandidate ? "—" : passed ? "PASS" : "FAIL"
 
-workflow_row(table panel, int row, string name, string state, string reason, string textSize, color background, color textColor, color passColor, color failColor, color waitColor) =>
-    color stateColor = state == "Passed" or state == "Ready" or state == "CONDITIONS MET" ? passColor : state == "Failed" or state == "FILTERED" or state == "INVALIDATED" ? failColor : state == "Off" or state == "History" or state == "Not required" ? textColor : waitColor
-    table.cell(panel, 0, row, name, bgcolor = background, text_color = textColor, text_size = textSize, text_halign = text.align_left, tooltip = reason)
-    table.cell(panel, 1, row, wrap_panel_text(state, 18), bgcolor = color.new(stateColor, 88), text_color = stateColor, text_size = textSize, text_halign = text.align_left, tooltip = reason)
-    table.cell(panel, 2, row, wrap_panel_text(reason, 34), bgcolor = background, text_color = textColor, text_size = textSize, text_halign = text.align_left, tooltip = reason)
+compact_text(string value, int limit) =>
+    str.length(value) > limit ? str.substring(value, 0, limit - 1) + "…" : value
+
+type DeskRow
+    table panel
+    int row
+    string name
+    string value
+    string detail
+    color hue
+    string textSize
+
+var array<DeskRow> deskRows = array.new<DeskRow>()
+if barstate.islast
+    deskRows.clear()
+
+desk_row(table panel, int row, string name, string value, string detail, color hue, string textSize) =>
+    // Queue rows; rendering has ONE call site to keep compiled size bounded.
+    deskRows.push(DeskRow.new(panel, row, name, value, detail, hue, textSize))
     row
 
-dashboard_row(
-     table dashboard,
-     int row,
-     string key,
-     string value,
-     color valueColor,
-     string tooltip,
-     string textSize,
-     color background,
-     color keyColor) =>
-    table.cell(
-         dashboard, 0, row, key,
-         bgcolor = background,
-         text_color = keyColor,
-         text_size = textSize,
-         text_halign = text.align_left,
-         text_font_family = font.family_monospace,
-         tooltip = tooltip)
-    table.cell(
-         dashboard, 1, row, value,
-         bgcolor = background,
-         text_color = valueColor,
-         text_size = textSize,
-         text_halign = text.align_right,
-         text_font_family = font.family_monospace,
-         tooltip = tooltip)
-    row
+same_pressure_window(string sessionWindow, int sessionAnchor, int dayAnchor) =>
+    str.substring(sessionWindow, 0, 9) == "0000-0000" and not na(sessionAnchor) and not na(dayAnchor) and sessionAnchor == dayAnchor
 
-pressure_matrix_row(
-     table dashboard,
-     int row,
-     string horizon,
-     float buyAmount,
-     float sellAmount,
-     float totalAmount,
-     float deltaAmount,
-     float deltaPercentValue,
-     string state,
-     color stateColor,
-     string textSize,
-     color background,
-     color textColor,
-     string extraTooltip) =>
-    float buyShare = totalAmount > 0 ? buyAmount / totalAmount * 100.0 : na
-    float sellShare = totalAmount > 0 ? sellAmount / totalAmount * 100.0 : na
-    string rawVolumes = "Buy " + format_volume(buyAmount) + " (" + format_share(buyShare) + ") · Sell " + format_volume(sellAmount) + " (" + format_share(sellShare) + ") · Total " + format_volume(totalAmount)
-    string rowTooltip = rawVolumes + (str.length(extraTooltip) > 0 ? "\n" + extraTooltip : "")
-    table.cell(dashboard, 0, row, horizon, bgcolor = background, text_color = textColor, text_size = textSize, text_halign = text.align_left, text_font_family = font.family_monospace, text_formatting = text.format_bold, tooltip = rowTooltip)
-    table.cell(dashboard, 1, row, format_volume(buyAmount) + " / " + format_volume(sellAmount), bgcolor = background, text_color = textColor, text_size = textSize, text_halign = text.align_right, text_font_family = font.family_monospace, tooltip = rowTooltip)
-    table.cell(dashboard, 2, row, format_percent(deltaPercentValue), bgcolor = color.new(stateColor, 89), text_color = stateColor, text_size = textSize, text_halign = text.align_right, text_font_family = font.family_monospace, tooltip = rowTooltip)
-    table.cell(dashboard, 3, row, format_signed_volume(deltaAmount), bgcolor = background, text_color = stateColor, text_size = textSize, text_halign = text.align_right, text_font_family = font.family_monospace, tooltip = rowTooltip)
-    table.cell(dashboard, 4, row, format_volume(totalAmount), bgcolor = background, text_color = textColor, text_size = textSize, text_halign = text.align_right, text_font_family = font.family_monospace, tooltip = rowTooltip)
-    table.cell(dashboard, 5, row, state, bgcolor = color.new(stateColor, 84), text_color = stateColor, text_size = textSize, text_halign = text.align_center, text_font_family = font.family_monospace, text_formatting = text.format_bold, tooltip = rowTooltip)
-    row
+calendar_midnight(int atTime, string zone) =>
+    timestamp(zone, year(atTime, zone), month(atTime, zone), dayofmonth(atTime, zone), 0, 0)
 
 // Pure per-level transitions are also executed by local regression tests.
 liquidity_event(LiquidityLevel level, int atBar, int atTime, float barHigh, float barLow, float barClose, float previousClose, float penetration) =>
@@ -1343,12 +1332,134 @@ float deltaRatio = hasOrderFlowData and totalVolume > 0 ? volumeDelta / totalVol
 float deltaPercent = deltaRatio * 100.0
 
 // ----------------------------------------------------------------------------
+// Pressure Zones: native-only, closed-window interpretation helpers
+// ----------------------------------------------------------------------------
+type PressureZone
+    float top = na
+    float bottom = na
+    float closingCvd = na
+    int cvdPeriod = na
+    int zonePeriod = na
+    int knownAt = na
+    float delta = na
+    float percent = na
+    float move = na
+    string detail = ""
+    box drawing = na
+    label tag = na
+    int started = na
+    int sessionId = na
+    float total = na
+    float firstPrice = na
+    float lastPrice = na
+    float vwap = na
+    int vwapBias = 9
+
+// One price-only 1m request; never clone the native footprint request. Sampling
+// below is restricted to closed delta-zone windows, including on realtime charts.
+pressure_vwap_step(float pv, float total, bool complete, float price, float vol, bool reset, bool openingObserved) =>
+    float nextPv = reset ? 0.0 : pv
+    float nextTotal = reset ? 0.0 : total
+    bool valid = reset ? openingObserved : complete
+    if na(price) or na(vol) or vol < 0
+        valid := false
+    else
+        nextPv += price * vol
+        nextTotal += vol
+    [nextPv, nextTotal, valid]
+
+pressure_vwap_source(string sessionWindow, string zone) =>
+    [stamp, closing, o, h, l, c, v, sid, pid, inside, ending] = fixed_minute_source(sessionWindow, zone, "Session only")
+    var int activeSession = na
+    var float pv = 0.0
+    var float total = 0.0
+    var bool complete = false
+    if inside
+        // A missing timestamp may be a minute with no trades/quotes. Accumulate
+        // reported bars like session VWAP; missing reported volume stays invalid.
+        bool openingObserved = observed_session_start(sid, time[1], stamp, barstate.isfirst)
+        [nextPv, nextTotal, valid] = pressure_vwap_step(pv, total, complete, (h + l + c) / 3.0, v, na(activeSession) or activeSession != sid, openingObserved)
+        pv := nextPv
+        total := nextTotal
+        complete := valid
+        activeSession := sid
+    float value = inside and complete and total > 0 ? pv / total : na
+    float hourAgo = inside and sid == sid[60] and closing - time_close[60] == 3600000 ? value[60] : na
+    [value, hourAgo, closing, sid]
+
+pressure_vwap_bias(float last, float vwap, float hourAgo, float tolerance) =>
+    int result = 9
+    if not na(last) and not na(vwap) and not na(hourAgo)
+        result := last > vwap and vwap - hourAgo > tolerance ? 1 : last < vwap and vwap - hourAgo < -tolerance ? -1 : 0
+    result
+
+pressure_vwap_name(int bias) =>
+    bias == 1 ? "VWAP ↑ BULLISH" : bias == -1 ? "VWAP ↓ BEARISH" : bias == 0 ? "VWAP ↔ MIXED" : "VWAP · WAIT"
+
+// 1 starts a whole clock window; 2 appends its next consecutive candle.
+// Gaps and partial initial windows are discarded, never stitched together.
+pressure_window_step(int activeStart, int previousClose, int stamp, int closing, int bucketStart, int bucketEnd, bool supported, int durationMs = 900000) =>
+    int result = 0
+    if supported and not na(bucketStart) and not na(bucketEnd) and bucketEnd - bucketStart == durationMs and stamp >= bucketStart and closing > stamp and closing <= bucketEnd
+        result := stamp == bucketStart ? 1 : not na(activeStart) and activeStart == bucketStart and stamp == previousClose ? 2 : 0
+    result
+
+pressure_trade_bias(int vwapBias, float first, float middle, float last, float weighted, float progress, bool complete, float dominance) =>
+    int result = 9
+    if complete and vwapBias != 9 and not na(first) and not na(middle) and not na(last) and not na(weighted) and not na(progress)
+        int buyers = (first >= dominance ? 1 : 0) + (middle >= dominance ? 1 : 0) + (last >= dominance ? 1 : 0)
+        int sellers = (first <= -dominance ? 1 : 0) + (middle <= -dominance ? 1 : 0) + (last <= -dominance ? 1 : 0)
+        result := vwapBias == 1 ? (buyers >= 2 and last > 0 and weighted >= dominance and progress > 0 ? 1 : 2) : vwapBias == -1 ? (sellers >= 2 and last < 0 and weighted <= -dominance and progress < 0 ? -1 : -2) : 0
+    result
+
+pressure_zone_percent(float buys, float sells) =>
+    float total = buys + sells
+    total > 0 ? 100.0 * (buys - sells) / total : na
+
+pressure_zone_cvd_step(float accumulated, float delta, bool periodKnown) =>
+    periodKnown and not na(accumulated) and not na(delta) ? accumulated + delta : na
+
+format_pressure_zone_volume(float value) =>
+    na(value) ? "Unavailable" : value == 0 ? "0" : (value > 0 ? "+" : "") + str.tostring(value, "#,###.##")
+
+format_pressure_zone_move(float value) =>
+    na(value) ? "Unavailable" : (value > 0 ? "+" : "") + str.tostring(value, format.mintick)
+
+pressure_zone_cvd_name() =>
+    pressureZoneCvdResetInput == "Selected Trading Session" ? "Session CVD" : "Trading-day CVD"
+
+// Price direction is the whole window's close minus open, not its delta fill.
+pressure_zone_divergence(float delta, float move) =>
+    int result = 0
+    if not na(delta) and not na(move)
+        result := delta > 0 and move < 0 ? -1 : delta < 0 and move > 0 ? 1 : 0
+    result
+
+pressure_zone_label_color(float delta, float move) =>
+    int side = pressure_zone_divergence(delta, move)
+    side == 1 ? color.green : side == -1 ? color.red : pressureZoneTextColorInput
+
+pressure_zone_label(PressureZone zone) =>
+    "Δ " + (na(zone.percent) ? "N/A" : format_percent(zone.percent))
+
+var array<string> flowNames = str.split("FLOW CONTEXT|VWAP · " + pressureZonePeriodText + " close|Zone Δ|Potential trade|Why · last 3 zones|Confirmation|Invalidation|CVD|Last swing event|Data", "|")
+var array<string> flowValues = array.new<string>(10, "Waiting for completed zone")
+var array<string> flowDetails = array.new<string>(10, "")
+var array<string> tradeValues = array.from("Waiting for three closed delta zones.", "Need complete zones and one hour of session VWAP.", "Wait for the next complete delta-zone close.", "No active directional scenario.")
+var array<string> tradeVwap = array.from("Waiting", "")
+
+
+// ----------------------------------------------------------------------------
 // Pressure horizons: candle, configured session and independent calendar day
 // ----------------------------------------------------------------------------
 // Session identity does not depend on out-of-session bars being present.
 // Daily pressure deliberately uses calendar midnight in the selected timezone.
 bool newPressureSession = sessionEntry
 
+var bool sessionOpeningObserved = false
+var bool dayOpeningObserved = false
+var bool previousDayOpeningObserved = false
+var int previousPressureDay = na
 var int pressureSessionSequence = 0
 var float sessionBuyVolume = 0.0
 var float sessionSellVolume = 0.0
@@ -1363,6 +1474,7 @@ var int sessionMissingDataBars = 0
 var bool sessionContainsEstimate = false
 
 if newPressureSession
+    sessionOpeningObserved := observed_session_start(configuredSessionId, time[1], time, barstate.isfirst)
     pressureSessionSequence += 1
     sessionBuyVolume := 0.0
     sessionSellVolume := 0.0
@@ -1414,18 +1526,27 @@ var int previousDayPressureBars = 0
 var int previousDayMissingDataBars = 0
 var bool previousDayContainsEstimate = false
 
-bool newPressureDay = na(activePressureDay) or dailyProfilePeriod != activePressureDay
+int pressureDayId = calendar_midnight(time, profileTimezone)
+bool newPressureDay = na(activePressureDay) or pressureDayId != activePressureDay
 if newPressureDay
+    previousDayOpeningObserved := dayOpeningObserved
+    previousPressureDay := activePressureDay
+    dayOpeningObserved := observed_session_start(pressureDayId, time[1], time, barstate.isfirst)
+    previousDayBuyVolume := na
+    previousDaySellVolume := na
+    previousDayTotalVolume := na
+    previousDayDelta := na
+    previousDayDeltaPercent := na
+    previousDayPressureBars := dailyPressureBars
+    previousDayMissingDataBars := dailyMissingDataBars
+    previousDayContainsEstimate := dailyContainsEstimate
     if not na(activePressureDay) and dailyTotalVolume > 0
         previousDayBuyVolume := dailyBuyVolume
         previousDaySellVolume := dailySellVolume
         previousDayTotalVolume := dailyTotalVolume
         previousDayDelta := dailyCvd
         previousDayDeltaPercent := dailyCvd / dailyTotalVolume * 100.0
-        previousDayPressureBars := dailyPressureBars
-        previousDayMissingDataBars := dailyMissingDataBars
-        previousDayContainsEstimate := dailyContainsEstimate
-    activePressureDay := dailyProfilePeriod
+    activePressureDay := pressureDayId
     dailyBuyVolume := 0.0
     dailySellVolume := 0.0
     dailyTotalVolume := 0.0
@@ -1585,9 +1706,9 @@ if showPhasesInput and barstate.isconfirmed
         activePhase := AuctionPhase.new(phaseDirection, bar_index, phaseLow, phaseHigh)
         activePhase.drawing := box.new(bar_index, phaseHigh, bar_index + 1, phaseLow, border_color = color.new(phaseColor, 55), bgcolor = color.new(phaseColor, 94))
         string phaseName = phaseDirection > 0 ? "Possible accumulation" : "Possible distribution"
-        string phaseExplanation = phaseName + " · hypothesis, not observed inventory.\nRecognized at this candle close using " + str.tostring(phaseWindow) + " trailing bars and two agreeing windows.\nRange " + format_price(phaseLow) + "–" + format_price(phaseHigh) + " (frozen).\nNet progress / travel " + str.tostring(phaseEfficiency, "#.00") + "; window RVOL " + str.tostring(phaseRvol, "#.00") + "×.\nLow-edge seller absorption: " + str.tostring(phaseLowAbsorptions) + "; high-edge buyer absorption: " + str.tostring(phaseHighAbsorptions) + ".\nNative direction-classified volume; no position or trade-entry claim."
+        string phaseExplanation = phaseName + " · hypothesis.\nKnown at close: " + str.tostring(phaseWindow) + " bars, two agreeing windows.\nFrozen range " + format_price(phaseLow) + "–" + format_price(phaseHigh) + "\nNet/travel " + str.tostring(phaseEfficiency, "#.00") + "; RVOL " + str.tostring(phaseRvol, "#.00") + "×\nAbsorption low/sellers " + str.tostring(phaseLowAbsorptions) + "; high/buyers " + str.tostring(phaseHighAbsorptions) + ".\nNative price proxy; not an entry."
         activePhase.evidence := phaseExplanation
-        activePhase.tag := label.new(bar_index, phaseDirection > 0 ? phaseLow : phaseHigh, phaseName + "\n" + (phaseDirection > 0 ? "Sellers absorbed at range lows" : "Buyers absorbed at range highs"), style = phaseDirection > 0 ? label.style_label_up : label.style_label_down, color = color.new(phaseColor, 15), textcolor = color.white, size = size.small, tooltip = phaseExplanation)
+        activePhase.tag := info_label(bar_index, phaseDirection > 0 ? phaseLow : phaseHigh, phaseName + "\n" + (phaseDirection > 0 ? "Sellers absorbed at range lows" : "Buyers absorbed at range highs"), phaseDirection > 0 ? label.style_label_up : label.style_label_down, color.new(phaseColor, 15), color.white, size.small, phaseExplanation)
         auctionPhases.push(activePhase)
         while auctionPhases.size() > phaseRetentionInput
             AuctionPhase oldPhase = auctionPhases.shift()
@@ -1818,6 +1939,280 @@ float recentDelta = math.sum(profileActive and hasOrderFlowData ? volumeDelta : 
 bool recentWindowValid = math.sum(profileActive and useNative and hasOrderFlowData ? 1.0 : 0.0, recentPressureInput) == recentPressureInput and pressureSessionSequence == pressureSessionSequence[recentPressureInput - 1]
 float recentDeltaPercent = recentWindowValid and recentTotal > 0 ? 100 * recentDelta / recentTotal : na
 
+// Pressure Zones run after profile, liquidity and time-volume calculations so
+// their interpretation can use existing context. VWAP uses a price-only request.
+// Request 5,000 source minutes; older VWAP snapshots stay unavailable.
+// Longer delta periods can retain zones beyond this VWAP history budget.
+[pressureVwap, pressureVwapHourAgo, pressureVwapClose, pressureVwapSession] = request.security(ticker.standard(syminfo.tickerid), "1", pressure_vwap_source(profileSessionInput, profileTimezone), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off, calc_bars_count = 5000)
+
+directional_bias(float lastClose, float ema, float earlierEma) =>
+    int direction = 9
+    if not na(lastClose) and not na(ema) and not na(earlierEma)
+        direction := lastClose > ema and ema > earlierEma ? 1 : lastClose < ema and ema < earlierEma ? -1 : 0
+    direction
+
+// Offsets are evaluated in the selected bias context, never in chart candles.
+// Offset + lookahead_on excludes the developing bias candle.
+[biasClose, biasEma, biasEarlierEma, biasClosedAt] = request.security(ticker.standard(syminfo.tickerid), biasTimeframeInput, [close[1], ta.ema(close, biasEmaLengthInput)[1], ta.ema(close, biasEmaLengthInput)[1 + biasSlopeLookbackInput], time_close[1]], gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+// Equal timeframes: at close this chart candle IS the latest confirmed bias bar.
+// Keep the previous confirmed request during its development; HTF stays offset.
+float chartBiasEma = ta.ema(close, biasEmaLengthInput)
+bool sameBiasTimeframe = chart.is_standard and chartSeconds == timeframe.in_seconds(biasTimeframeInput)
+if sameBiasTimeframe and barstate.isconfirmed
+    biasClose := close
+    biasEma := chartBiasEma
+    biasEarlierEma := chartBiasEma[biasSlopeLookbackInput]
+    biasClosedAt := time_close
+bool directionalBiasSupported = chart.is_standard and chartSeconds <= timeframe.in_seconds(biasTimeframeInput)
+int directionalBias = directionalBiasSupported ? directional_bias(biasClose, biasEma, biasEarlierEma) : 9
+
+// Option B bridge: raw native-classified volume units, never LTF estimates.
+// Updated only when the existing clock-aligned zone commits. Drawings may be
+// trimmed without shortening these historical series. Slots: delta/move/end/valid.
+var array<float> completedZoneExport = array.new_float(4, na)
+
+draw_pressure_zones() =>
+    var array<PressureZone> completed = array.new<PressureZone>()
+    var array<label> confirmationLabels = array.new<label>()
+    var int activeZonePeriod = na
+    var int activeCvdPeriod = na
+    var int observedDay = na
+    var int observedSession = na
+    var float runningCvd = na
+    var int count = 0
+    var int left = na
+    var int started = na
+    var int previousWindowClose = na
+    var int startingSession = na
+    var int startingCvdPeriod = na
+    var bool sameCvdPeriod = false
+    var float firstOpen = na
+    var float startAtr = na
+    var float top = na
+    var float bottom = na
+    var float buys = 0.0
+    var float sells = 0.0
+    var string lastSwing = "No confirmed swing in session"
+    var string swingDetail = "Swing confirmation is delayed by the configured pivot strength."
+    var PressureZone latest = na
+    bool supported = chart.is_standard and timeframe.isintraday and chartSeconds >= 60 and chartSeconds <= pressureZoneSeconds and pressureZoneSeconds % chartSeconds == 0
+    int bucketStart = time(pressureZoneTimeframeInput)
+    int bucketEnd = time_close(pressureZoneTimeframeInput)
+    bool showLabels = showPressureZoneLabelsInput
+    var box previewBox = showDevelopingPressureZoneInput ? box.new(na, na, na, na, border_style = line.style_dashed) : na
+    var label previewLabel = showDevelopingPressureZoneInput and showLabels ? label.new(na, na, style = label.style_label_down, color = pressureZoneLabelBackgroundInput, textcolor = pressureZoneTextColorInput, size = pressureZoneTextSizeInput) : na
+
+    // An observed opening boundary is required. The first partial period cannot
+    // acquire a plausible but truncated CVD merely because history was loaded.
+    if not na(time_tradingday[1]) and time_tradingday != time_tradingday[1]
+        observedDay := time_tradingday
+    if profileActive and observed_session_start(configuredSessionId, time[1], time, barstate.isfirst)
+        observedSession := configuredSessionId
+    int dayPeriod = supported and observedDay == time_tradingday ? observedDay : na
+    int sessionPeriod = supported and sessionBarAligned and observedSession == configuredSessionId ? observedSession : na
+    bool sessionZones = pressureZoneResetInput == "Selected Trading Session"
+    int zonePeriod = sessionZones ? sessionPeriod : dayPeriod
+    int cvdPeriod = pressureZoneCvdResetInput == "Selected Trading Session" ? sessionPeriod : dayPeriod
+    if na(zonePeriod) or na(activeZonePeriod) or activeZonePeriod != zonePeriod
+        count := 0
+        started := na
+        previousWindowClose := na
+        latest := na
+        activeZonePeriod := zonePeriod
+        if not na(completedZoneExport.get(2))
+            completedZoneExport.set(3, 0.0)
+    if na(cvdPeriod) or na(activeCvdPeriod) or activeCvdPeriod != cvdPeriod
+        runningCvd := na(cvdPeriod) ? na : 0.0
+        activeCvdPeriod := cvdPeriod
+
+    float barBuy = na
+    float barSell = na
+    float barDelta = na
+    if supported and nativeAvailable and (not na(zonePeriod) or not na(cvdPeriod))
+        // Main source mode can be LTF Estimate; zones still read ONLY the native
+        // object. Missing footprint never silently falls back or becomes zero.
+        float nativeBuy = useNative ? buyVolume : requestedFootprint.buy_volume()
+        float nativeSell = useNative ? sellVolume : requestedFootprint.sell_volume()
+        float nativeTotal = useNative ? totalVolume : requestedFootprint.total_volume()
+        float nativeDelta = useNative ? volumeDelta : requestedFootprint.delta()
+        bool explicitZero = nativeBuy == 0 and nativeSell == 0 and nativeTotal == 0 and nativeDelta == 0
+        if explicitZero or classified_flow_valid(nativeBuy, nativeSell, nativeTotal, nativeDelta)
+            barBuy := nativeBuy
+            barSell := nativeSell
+            barDelta := nativeBuy - nativeSell
+
+    if barstate.isconfirmed
+        if newPressureSession
+            lastSwing := "No confirmed swing in session"
+            swingDetail := "Swing divergence differs from zone disagreement."
+        bool cleanSwingData = supported and useNative and sessionMissingDataBars == 0 and not sessionContainsEstimate
+        if cleanSwingData and (bullishCvdDivergence or bearishCvdDivergence)
+            string direction = bullishCvdDivergence and bearishCvdDivergence ? "Conflicting" : bullishCvdDivergence ? "Bullish" : "Bearish"
+            lastSwing := direction + " · " + str.format_time(time_close, "HH:mm", profileTimezone)
+            swingDetail := direction + " swing divergence confirmed at " + str.format_time(time_close, "dd MMM HH:mm", profileTimezone) + " (" + profileTimezone + ").\nPivot candle opened " + str.format_time(time[divergencePivotEffective], "HH:mm", profileTimezone) + "; delay " + str.tostring(divergencePivotEffective) + " candles. Past event, not an entry; legacy signals unchanged."
+            if showDivergenceInput and showCvdConfirmationTimeInput
+                label recognition = info_label(bar_index, bullishCvdDivergence ? low : high, direction + " CVD confirmed", bullishCvdDivergence ? label.style_label_up : label.style_label_down, color.new(dashboardBackgroundInput, 10), bullishCvdDivergence and bearishCvdDivergence ? dashboardTextInput : bullishCvdDivergence ? pressureZoneBuyColorInput : pressureZoneSellColorInput, size.tiny, swingDetail)
+                confirmationLabels.push(recognition)
+                if confirmationLabels.size() > 3
+                    label.delete(confirmationLabels.shift())
+        if not na(cvdPeriod)
+            runningCvd := pressure_zone_cvd_step(runningCvd, barDelta, true)
+        int windowStep = pressure_window_step(started, previousWindowClose, time, time_close, bucketStart, bucketEnd, supported and not na(zonePeriod), pressureZoneMs)
+        if windowStep == 0
+            count := 0
+            started := na
+            previousWindowClose := na
+        if windowStep > 0
+            if windowStep == 1
+                count := 0
+                left := bar_index
+                started := time
+                startingSession := configuredSessionId
+                startingCvdPeriod := cvdPeriod
+                sameCvdPeriod := not na(cvdPeriod)
+                firstOpen := open
+                startAtr := currentAtr[1]
+                top := high
+                bottom := low
+                buys := barBuy
+                sells := barSell
+            else
+                sameCvdPeriod := sameCvdPeriod and not na(cvdPeriod) and cvdPeriod == startingCvdPeriod
+                if high > top
+                    top := high
+                if low < bottom
+                    bottom := low
+                buys += barBuy
+                sells += barSell
+            count += 1
+            previousWindowClose := time_close
+            if time_close == bucketEnd
+                PressureZone zone = PressureZone.new()
+                zone.top := top
+                zone.bottom := bottom
+                zone.percent := pressure_zone_percent(buys, sells)
+                zone.delta := buys - sells
+                zone.cvdPeriod := sameCvdPeriod ? cvdPeriod : na
+                zone.zonePeriod := zonePeriod
+                zone.closingCvd := not na(zone.percent) and sameCvdPeriod ? runningCvd : na
+                zone.knownAt := time_close
+                zone.started := started
+                zone.sessionId := startingSession
+                zone.total := buys + sells
+                zone.firstPrice := firstOpen
+                zone.lastPrice := close
+                bool vwapReady = sessionBarAligned and started >= startingSession and pressureVwapSession == startingSession and pressureVwapClose == time_close
+                zone.vwap := vwapReady ? pressureVwap : na
+                zone.vwapBias := pressure_vwap_bias(close, zone.vwap, vwapReady ? pressureVwapHourAgo : na, pressureVwapFlatTicksInput * syminfo.mintick)
+                zone.move := close - firstOpen
+                bool exportValid = not na(zone.percent) and not na(zone.delta) and not na(zone.move)
+                completedZoneExport.set(0, exportValid ? zone.delta : na)
+                completedZoneExport.set(1, zone.move)
+                completedZoneExport.set(2, float(zone.knownAt))
+                completedZoneExport.set(3, exportValid ? 1.0 : 0.0)
+                string periodStart = na(cvdPeriod) ? "Unavailable" : str.format_time(cvdPeriod, "dd MMM HH:mm", pressureZoneCvdResetInput == "Trading Day" ? "Etc/UTC" : profileTimezone)
+                zone.detail := pressureZonePeriodText + " " + str.format_time(started, "HH:mm", profileTimezone) + "–" + str.format_time(time_close, "HH:mm", profileTimezone) + " · " + profileTimezone + ".\nΔ " + format_pressure_zone_volume(zone.delta) + " / " + format_percent(zone.percent) + "; buy/sell " + format_volume(buys) + " / " + format_volume(sells) + ".\nPrice move " + format_pressure_zone_move(zone.move) + " pts.\n" + pressure_zone_cvd_name() + " " + format_pressure_zone_volume(zone.closingCvd) + "; reset " + periodStart + ".\nNative pressure proxy, not bid/ask; units: " + syminfo.volumetype
+                int divergence = pressure_zone_divergence(zone.delta, zone.move)
+                zone.detail += "\n" + (na(zone.percent) ? "Price/delta comparison unavailable." : divergence == -1 ? "Positive delta, but zone close below open: possible passive sellers absorbing buying." : divergence == 1 ? "Negative delta, but zone close above open: possible passive buyers absorbing selling." : "No opposite-sign price/delta divergence.") + "\nZone fill follows delta, not price direction. This mismatch does not confirm absorption or a reversal; proxy data cannot identify passive orders."
+                if not na(zone.percent)
+                    color hue = pressure_color(zone.percent, true, pressureZoneDominanceInput, pressureZoneBuyColorInput, pressureZoneSellColorInput, pressureZoneNeutralColorInput)
+                    zone.drawing := box.new(left, top, bar_index, bottom, xloc = xloc.bar_index, bgcolor = color.new(hue, pressureZoneTransparencyInput), border_color = color.new(hue, pressureZoneBorderTransparencyInput))
+                if showLabels
+                    bool below = pressureZoneLabelPositionInput == "Below Zone" or pressureZoneLabelPositionInput == "Alternating" and int(started / pressureZoneMs) % 2 == 0
+                    float spacing = pressureZoneLabelOffsetInput * syminfo.mintick + nz(startAtr) * pressureZoneLabelAtrInput
+                    zone.tag := info_label(left + int((bar_index - left) / 2), below ? bottom - spacing : top + spacing, pressure_zone_label(zone), below ? label.style_label_up : label.style_label_down, pressureZoneLabelBackgroundInput, pressure_zone_label_color(zone.delta, zone.move), pressureZoneTextSizeInput, zone.detail)
+                    label.set_text_formatting(zone.tag, text.format_bold)
+                completed.push(zone)
+                if completed.size() > math.max(3, pressureZoneLimitInput)
+                    PressureZone oldest = completed.shift()
+                    box.delete(oldest.drawing)
+                    label.delete(oldest.tag)
+                if completed.size() > pressureZoneLimitInput
+                    PressureZone unlabelled = completed.get(completed.size() - pressureZoneLimitInput - 1)
+                    label.delete(unlabelled.tag)
+                    box.delete(unlabelled.drawing)
+                    unlabelled.tag := na
+                    unlabelled.drawing := na
+                latest := zone
+                count := 0
+                started := na
+                previousWindowClose := na
+
+    if showDevelopingPressureZoneInput and barstate.islast
+        // Project from committed totals; the open candle never accumulates twice.
+        bool live = not barstate.isconfirmed
+        int previewCount = count + (live ? 1 : 0)
+        int previewLeft = count == 0 ? bar_index : left
+        float previewTop = count == 0 ? high : live ? math.max(top, high) : top
+        float previewBottom = count == 0 ? low : live ? math.min(bottom, low) : bottom
+        float previewBuy = count == 0 ? barBuy : live ? buys + barBuy : buys
+        float previewSell = count == 0 ? barSell : live ? sells + barSell : sells
+        float previewPercent = pressure_zone_percent(previewBuy, previewSell)
+        int periodClose = sessionZones ? time_close("1D", profileSessionInput, profileTimezone) : time_close("1D")
+        bool endsHere = barstate.isconfirmed and time_close >= periodClose
+        bool previewAligned = count > 0 and started == bucketStart or live and time == bucketStart
+        bool visible = supported and not na(zonePeriod) and previewAligned and not endsHere and previewCount > 0
+        color hue = pressure_color(previewPercent, not na(previewPercent), pressureZoneDominanceInput, pressureZoneBuyColorInput, pressureZoneSellColorInput, pressureZoneNeutralColorInput)
+        box.set_lefttop(previewBox, visible and not na(previewPercent) ? previewLeft : na, visible ? previewTop : na)
+        box.set_rightbottom(previewBox, visible and not na(previewPercent) ? bar_index : na, visible ? previewBottom : na)
+        box.set_bgcolor(previewBox, color.new(hue, math.min(100, pressureZoneTransparencyInput + 8)))
+        box.set_border_color(previewBox, color.new(hue, math.min(65, pressureZoneBorderTransparencyInput)))
+        if showLabels
+            label.set_xy(previewLabel, visible ? bar_index : na, visible ? previewTop + pressureZoneLabelOffsetInput * syminfo.mintick : na)
+            label.set_text(previewLabel, visible ? "LIVE " + pressureZonePeriodText + " · Δ " + (na(previewPercent) ? "N/A" : format_percent(previewPercent)) : "")
+            label.set_textcolor(previewLabel, pressure_zone_label_color(previewBuy - previewSell, close - (count == 0 ? open : firstOpen)))
+            label.set_tooltip(previewLabel, "Developing price/delta mismatch can change before the zone close. Possible absorption only; proxy data, not confirmed passive orders. Live zone excluded from the closed three-zone scenario.")
+
+    if barstate.islast
+        if singleTable or (separateTables and showPressureContextInput)
+            bool current = supported and not na(latest) and latest.zonePeriod == zonePeriod and time < latest.knownAt + pressureZoneMs
+            int scenario = 9
+            float weighted = na
+            bool threeReady = false
+            if current and completed.size() >= 3
+                PressureZone first = completed.get(completed.size() - 3)
+                PressureZone middle = completed.get(completed.size() - 2)
+                threeReady := first.knownAt == middle.started and middle.knownAt == latest.started and first.sessionId == latest.sessionId and middle.sessionId == latest.sessionId and latest.sessionId == configuredSessionId and first.zonePeriod == latest.zonePeriod and middle.zonePeriod == latest.zonePeriod
+                float total = first.total + middle.total + latest.total
+                weighted := total > 0 ? 100 * (first.delta + middle.delta + latest.delta) / total : na
+                scenario := pressure_trade_bias(latest.vwapBias, first.percent, middle.percent, latest.percent, weighted, latest.lastPrice - first.firstPrice, threeReady and sessionBarAligned, pressureZoneDominanceInput)
+            string idea = "No clear setup. Wait."
+            string reason = "Price and VWAP slope disagree, or VWAP is flat."
+            string confirm = "Wait for price, VWAP and three-zone pressure to align."
+            string invalidation = "No active directional scenario."
+            if scenario == 9
+                idea := "Waiting for complete delta-zone context."
+                reason := not supported ? "Use standard candles of at least 1m that divide the selected delta period exactly." : not current or not threeReady ? "Need three consecutive closed zones in this session." : latest.vwapBias == 9 ? "VWAP needs a complete session opening and one hour of history." : "Zone volume is missing or the configured session is closed."
+                confirm := "Wait for the next valid delta-zone close."
+            else if math.abs(scenario) == 1
+                bool bullish = scenario == 1
+                idea := bullish ? "Potential LONG after a pullback." : "Potential SHORT after a bounce."
+                reason := bullish ? "Last close is above rising VWAP; buying leads in at least 2/3 zones and price advanced." : "Last close is below falling VWAP; selling leads in at least 2/3 zones and price declined."
+                confirm := bullish ? "Watch a VWAP retest that holds, then a bullish structure break. No entry yet." : "Watch a VWAP retest that rejects, then a bearish structure break. No entry yet."
+                invalidation := bullish ? "Cancel if a completed delta zone closes below VWAP." : "Cancel if a completed delta zone closes above VWAP."
+            else if math.abs(scenario) == 2
+                idea := "No clear setup. Pressure conflicts."
+                reason := scenario == 2 ? "Price is above rising VWAP, but the last three zones do not confirm buying with price progress." : "Price is below falling VWAP, but the last three zones do not confirm selling with price progress."
+            tradeValues.set(0, idea)
+            tradeValues.set(1, reason + (not na(weighted) and threeReady ? " Combined Δ " + format_percent(weighted) + "." : ""))
+            tradeValues.set(2, confirm)
+            tradeValues.set(3, invalidation)
+            tradeVwap.set(0, current ? pressure_vwap_name(latest.vwapBias) + " · " + format_price(latest.vwap) : "Waiting for a closed zone")
+            tradeVwap.set(1, current ? "As of " + str.format_time(latest.knownAt, "HH:mm", profileTimezone) + " · " + profileTimezone + ". Last three completed " + pressureZonePeriodText + " windows only; live zone excluded. Scenario is a heuristic, not an entry signal or forecast. " + latest.detail : "Await complete clock-aligned windows. No live-candle decisions.")
+            string detail = current ? latest.detail : "Await complete delta zone after observed reset."
+            string header = current ? "Closed " + str.format_time(latest.knownAt, "HH:mm", profileTimezone) : "Waiting"
+            bool cvdCurrent = current and latest.cvdPeriod == cvdPeriod and not na(latest.closingCvd)
+            flowNames.set(7, pressure_zone_cvd_name())
+            array<string> values = array.from(header, tradeVwap.get(0), current ? format_percent(latest.percent) + " · " + format_pressure_zone_volume(latest.delta) : "Unavailable", tradeValues.get(0), tradeValues.get(1), tradeValues.get(2), tradeValues.get(3), cvdCurrent ? format_pressure_zone_volume(latest.closingCvd) : "Unavailable", lastSwing, "TV native proxy · " + syminfo.volumetype)
+            for row = 0 to 9
+                flowValues.set(row, values.get(row))
+                flowDetails.set(row, row == 8 ? swingDetail : row >= 3 and row <= 6 ? tradeVwap.get(1) : detail)
+    0
+
+if showPressureZonesInput
+    draw_pressure_zones()
+
+
 var int abovePriorValueCloses = 0
 var int belowPriorValueCloses = 0
 if newProfile or newPressureSession
@@ -1852,7 +2247,7 @@ if barstate.isconfirmed
                 box.set_bgcolor(zone.drawing, color.new(zoneColor, localImbalance ? 70 : zone.state == 0 ? 88 : 96))
                 box.set_text(zone.drawing, not localImbalance and showZoneText and bar_index - zone.born >= 6 ? (zone.direction > 0 ? "Buy imbalance · " : "Sell imbalance · ") + lifecycle + (zone.repeats > 0 ? " · +" + str.tostring(zone.repeats) + " nearby repeats" : "") : "")
                 if not na(zone.tag)
-                    label.set_tooltip(zone.tag, zone.evidence + "\nCurrent reference status: " + lifecycle + ".\nNearby same-side repeats hidden: " + str.tostring(zone.repeats) + ". First band/volume are unchanged; repeats are not additional independent confirmations.")
+                    label.set_tooltip(zone.tag, zone.evidence + "\nCurrent reference status: " + lifecycle + ".\nNearby same-side repeats hidden: " + str.tostring(zone.repeats) + ". Original band/volume retained; repeats are not independent evidence.")
         displayIndex -= 1
     for zone in flowZones
         zone.state := imbalance_lifecycle(zone.state, zone.direction, zone.bottom, zone.top, zone.born, bar_index, high, low, close, newPressureSession, profileActive, zoneExpiryEffective)
@@ -1882,9 +2277,9 @@ if barstate.isconfirmed
                     color zoneColor = direction > 0 ? positiveDeltaColorInput : negativeDeltaColorInput
                     zone.drawing := box.new(bar_index, top, bar_index + 1, bottom, bgcolor = color.new(zoneColor, localImbalance ? 70 : 88), border_color = color.new(zoneColor, 30), text = "", text_size = size.small, text_color = zoneColor, text_wrap = text.wrap_auto)
                     if localImbalance
-                        zone.evidence := (direction > 0 ? "BUY" : "SELL") + " classified imbalance at " + format_price(bottom) + "–" + format_price(top) + ".\n" + str.tostring(zone.rows) + " consecutive rows; diagonal threshold " + str.tostring(imbalancePercentEffective, "#") + "%.\nStack contains " + str.tostring(zone.share, "#.0") + "% of candle total volume (both sides).\nCandle delta " + format_percent(deltaPercent) + "; RVOL " + str.tostring(relativeVolume, "#.00") + "×.\nDirection-classified volume, not exchange aggressor flags. Not an entry."
+                        zone.evidence := (direction > 0 ? "BUY" : "SELL") + " imbalance " + format_price(bottom) + "–" + format_price(top) + "\n" + str.tostring(zone.rows) + " rows; diagonal ≥ " + str.tostring(imbalancePercentEffective, "#") + "%\nStack: " + str.tostring(zone.share, "#.0") + "% of candle volume (both sides).\nCandle Δ " + format_percent(deltaPercent) + "; RVOL " + str.tostring(relativeVolume, "#.00") + "×.\nPrice proxy, not aggressor flags or entry."
                         if direction > 0 ? showBuyImbalanceLabelsInput : showSellImbalanceLabelsInput
-                            zone.tag := label.new(bar_index, direction > 0 ? low : high, (direction > 0 ? "BUY IMB" : "SELL IMB") + " · " + str.tostring(zone.rows) + " rows", style = direction > 0 ? label.style_label_up : label.style_label_down, color = color.new(zoneColor, 15), textcolor = color.white, size = size.small, tooltip = zone.evidence + "\nCurrent reference status: Fresh.")
+                            zone.tag := info_label(bar_index, direction > 0 ? low : high, (direction > 0 ? "BUY IMB" : "SELL IMB") + " · " + str.tostring(zone.rows) + " rows", direction > 0 ? label.style_label_up : label.style_label_down, color.new(zoneColor, 15), color.white, size.small, zone.evidence + "\nCurrent reference status: Fresh.")
                     retain_imbalance_drawing(zone, displayedFlowZones, imbalanceVisibleLimitInput)
                 // This is unconditional: display filtering cannot delete ICT evidence.
                 flowZones.push(zone)
@@ -2120,7 +2515,7 @@ if enableIctInput and barstate.isconfirmed
         if showIctMarksInput and showTransitionLabel
             color eventColor = ictQualifiedEvent ? (ict.direction > 0 ? positiveDeltaColorInput : negativeDeltaColorInput) : color.gray
             string markText = ictQualifiedEvent ? (ictExecutionInput == "Limit at FVG" ? "LIMIT READY" : "RETEST MET") : ict.state
-            ictLabels.push(label.new(bar_index, ict.direction > 0 ? low : high, (ict.direction > 0 ? "LONG\n" : "SHORT\n") + markText, style = ict.direction > 0 ? label.style_label_up : label.style_label_down, color = color.new(eventColor, 25), textcolor = color.white, size = entryTextSizeInput, tooltip = ict.state + "\n" + detail))
+            ictLabels.push(info_label(bar_index, ict.direction > 0 ? low : high, (ict.direction > 0 ? "LONG\n" : "SHORT\n") + markText, ict.direction > 0 ? label.style_label_up : label.style_label_down, color.new(eventColor, 25), color.white, entryTextSizeInput, ict.state + "\n" + detail))
             while ictLabels.size() > retainedIctLabels
                 label.delete(ictLabels.shift())
         if ictAlertsInput and (ictAlertScopeInput == "All state changes" or ictQualifiedEvent)
@@ -2262,14 +2657,16 @@ var string closedPressureText = "Waiting for a closed candle"
 var string closedPressureDetail = ""
 var string closedPressureTooltip = ""
 var color closedPressureColor = color.gray
+var string closedPressureSummary = "Waiting for closed candle"
 if barstate.isconfirmed
     string directionText = candleGrade > 0 ? "BUY" : "SELL"
     string gradeText = not chart.is_standard ? "Use standard candles" : not hasOrderFlowData ? "No flow data" : not pressureTotalsValid ? "Inconsistent flow totals" : not useNative ? "LTF estimate · no pressure colour" : candleGrade == 0 ? "Neutral delta" : math.abs(candleGrade) == 1 ? directionText + " bias · weak/unqualified" : math.abs(candleGrade) == 3 ? "Strong " + directionText + " pressure" : directionText + " pressure"
     string sourceText = useNative ? "Native proxy" : useFallback ? "LTF estimate" : "No flow"
+    closedPressureSummary := not hasOrderFlowData ? "No flow data" : format_percent(deltaPercent) + " · RVOL " + (na(relativeVolume) ? "—" : str.tostring(relativeVolume, "#.00") + "×")
     closedPressureText := str.format_time(time, "HH:mm", profileTimezone) + " closed · " + gradeText
     string priceResponse = not candleNativeReady ? "Response unavailable" : sellersAbsorbed ? "Sellers possibly absorbed" : buyersAbsorbed ? "Buyers possibly absorbed" : deltaPercent > 0 and close < open ? "Buy delta / price fell" : deltaPercent < 0 and close > open ? "Sell delta / price rose" : "Price and delta: no rejection flag"
     closedPressureDetail := "Δ " + format_percent(deltaPercent) + " · RVOL " + (na(relativeVolume) ? "—" : str.tostring(relativeVolume, "#.00") + "×") + " · " + priceResponse
-    closedPressureTooltip := sourceText + " · " + str.format_time(time, "dd MMM HH:mm", profileTimezone) + " (bar opening time, " + profileTimezone + ").\nBuy-classified " + format_volume(buyVolume) + "; sell-classified " + format_volume(sellVolume) + "; total " + format_volume(totalVolume) + "; delta " + format_signed_volume(volumeDelta) + ".\nDelta = 100 × (buy − sell) / total. Body hue uses this sign, NOT close versus open.\nDirectional colour requires |delta| ≥ " + str.tostring(math.max(deltaNeutralThresholdInput, directionalDeltaPercentInput), "#.0") + "% and RVOL ≥ " + str.tostring(minimumRelativeVolumeEffective, "#.00") + "×; strong ≥ " + str.tostring(extremeDeltaPercentEffective, "#.0") + "%. Opacity is user-configurable; the grade, not visual darkness, defines qualification.\nNative footprint volume is classified from intrabar price direction, not exchange aggressor flags. Feed volume type: " + syminfo.volumetype + ".\nImbalance rows: buy " + str.tostring(buyImbalanceCount) + ", sell " + str.tostring(sellImbalanceCount) + ". Best qualified stack: buy " + str.tostring(bestBuyStackRows) + ", sell " + str.tostring(bestSellStackRows) + ".\n" + priceResponse + ". Absorption is a price/delta hypothesis, not observed passive executions.\nPressure body: open candles use the neutral colour. Original layout: chart colours are preserved. Historical footprint classifications may change after reload."
+    closedPressureTooltip := sourceText + " · " + str.format_time(time, "dd MMM HH:mm", profileTimezone) + " open · " + profileTimezone + "\nBuy/sell " + format_volume(buyVolume) + " / " + format_volume(sellVolume) + "; total " + format_volume(totalVolume) + "; Δ " + format_signed_volume(volumeDelta) + "\nΔ% = 100 × (buy − sell)/total; hue = sign.\nDirectional ≥ " + str.tostring(math.max(deltaNeutralThresholdInput, directionalDeltaPercentInput), "#.0") + "%; RVOL ≥ " + str.tostring(minimumRelativeVolumeEffective, "#.00") + "×; strong ≥ " + str.tostring(extremeDeltaPercentEffective, "#.0") + "%. Opacity ≠ grade.\nPrice proxy, not aggressor flags; units: " + syminfo.volumetype + "\nImbalance buy/sell " + str.tostring(buyImbalanceCount) + " / " + str.tostring(sellImbalanceCount) + "; best stacks " + str.tostring(bestBuyStackRows) + " / " + str.tostring(bestSellStackRows) + "\n" + priceResponse + ". Tentative absorption.\nOpen neutral; Original uses chart colours. History may revise."
     closedPressureColor := math.abs(candleGrade) >= 2 ? color.new(pressureHue, 0) : chart.fg_color
 
 // Make the original chart candle transparent only while replacement candles are enabled.
@@ -2348,11 +2745,10 @@ plot(
 // ----------------------------------------------------------------------------
 // Developing session profile histogram
 // -----------------------------------------------------------------------------
-// Buy / Sell Split is the detailed footprint-style default. Total Volume keeps
+// Buy / Sell Split draws separate sell and buy histograms. Total Volume keeps
 // an auction-first shape, while Delta Dominance keeps total width and changes hue.
 // The full analytical map is preserved; only display rows are consolidated.
-// Values are written into these same boxes from displayBuys/displaySells, so
-// their text and bar widths always use the exact same consolidated buckets.
+// Histogram widths use consolidated buy/sell buckets; no footprint row text.
 draw_session_profile() =>
     var array<box> sessionProfileBoxes = array.new<box>()
     var line sessionProfileAxis = na
@@ -2412,12 +2808,11 @@ draw_session_profile() =>
                 if showProfileLegendInput
                     string profileKeyText = profileDisplayModeInput == "Buy / Sell Split" ? "SELL | BUY" : profileDisplayModeInput == "Delta Dominance" ? "DELTA COLOUR · TOTAL WIDTH" : "TOTAL VOLUME"
                     profileKeyText += fixedProfileEngine ? " · 1m EST." : " · CHART TF"
-                    profileKeyText += showFootprintValuesInput ? "\n" + footprintValueModeInput : ""
                     string profileCoverage = fixedProfileEngine ? "Closed 1m OHLCV · uniform range allocation · up/down proxy" : profileContainsEstimate ? "Contains estimated flow" : "Chart-timeframe native classified flow"
                     profileCoverage += profileIncomplete ? " · PARTIAL" : ""
                     profileCoverage += profileBinLimitHit ? " · ROW LIMIT" : ""
-                    string profileKeyTooltip = "Session aggregate · " + profileResetInput + " reset\n" + profileCoverage + "\n" + str.tostring(sourceRowCount) + " occupied analytical rows; " + str.tostring(displayRowCount) + " display intervals.\nDisplayed row height: " + format_price(sessionProfilePriceStep * rowsPerDisplayBucket) + "; analytical row height: " + format_price(sessionProfilePriceStep) + ".\nNumbers sum each display bucket; POC / VAH / VAL use the analytical profile.\n" + profileColourModeInput + ". Neutral delta band: " + str.tostring(profileNeutralPercentInput, "#.#") + "%.\nBuy/sell are intrabar price-direction classifications, not exchange aggressor flags."
-                    sessionProfileKey := label.new(profileDisplayModeInput == "Buy / Sell Split" ? profileCenterIndex : profileLeftIndex + int(profileWidthInput / 2), displayHighs.last() + sessionProfilePriceStep * rowsPerDisplayBucket, profileKeyText, xloc = xloc.bar_index, style = label.style_label_down, color = chart.bg_color, textcolor = chart.fg_color, size = size.tiny, tooltip = profileKeyTooltip)
+                    string profileKeyTooltip = "Session · " + profileResetInput + " reset\n" + profileCoverage + "\nAnalytical/display rows: " + str.tostring(sourceRowCount) + " / " + str.tostring(displayRowCount) + "\nHeight display/analytical: " + format_price(sessionProfilePriceStep * rowsPerDisplayBucket) + " / " + format_price(sessionProfilePriceStep) + "\nWidths: bucket sums; POC/VA: original grid.\n" + profileColourModeInput + "; neutral ±" + str.tostring(profileNeutralPercentInput, "#.#") + "%.\nPrice proxy, not aggressor flags."
+                    sessionProfileKey := info_label(profileDisplayModeInput == "Buy / Sell Split" ? profileCenterIndex : profileLeftIndex + int(profileWidthInput / 2), displayHighs.last() + sessionProfilePriceStep * rowsPerDisplayBucket, profileKeyText, label.style_label_down, chart.bg_color, chart.fg_color, size.tiny, profileKeyTooltip)
 
                 if profileDisplayModeInput == "Buy / Sell Split"
                     sessionProfileAxis := line.new(
@@ -2444,200 +2839,64 @@ draw_session_profile() =>
                     int totalWidth = largestDisplayedTotal > 0 ? int(math.round(rowTotal / largestDisplayedTotal * profileWidthInput)) : 0
                     float rowDeltaRatio = rowTotal > 0 ? (rowBuy - rowSell) / rowTotal : 0.0
                     color dominanceColor = profile_dominance_colour(rowDeltaRatio, profileNeutralPercentInput, profileColourModeInput, profileBuyColorInput, profileSellColorInput, profileNeutralColorInput)
-                    color sellFill = profile_fill(profileSellColorInput, profileColourModeInput, rowTransparency)
-                    color buyFill = profile_fill(profileBuyColorInput, profileColourModeInput, rowTransparency)
-                    int valueWidthMinimum = minimumValueRowWidthInput * (footprintNumberFormatInput == "Full" ? 2 : 1) * (footprintValueTextSizeInput == size.normal ? 2 : 1)
-                    bool showSideValues = showFootprintValuesInput and footprintValueModeInput == "Sell × Buy"
-                    bool showSellValue = showSideValues and sellWidth >= valueWidthMinimum
-                    bool showBuyValue = showSideValues and buyWidth >= valueWidthMinimum
-                    bool showCombinedSplitValue = showFootprintValuesInput and not showSideValues and math.max(sellWidth, buyWidth) >= valueWidthMinimum
-                    bool combinedValueOnSell = sellWidth >= buyWidth
-                    string combinedBuySellText = format_footprint_value(rowSell, footprintNumberFormatInput) + " × " + format_footprint_value(rowBuy, footprintNumberFormatInput)
-                    string summaryText =
-                         footprintValueModeInput == "Delta" ? format_signed_footprint_value(rowBuy - rowSell, footprintNumberFormatInput) :
-                         footprintValueModeInput == "Total volume" ? format_footprint_value(rowTotal, footprintNumberFormatInput) : combinedBuySellText
-                    color summaryTextColor =
-                         footprintValueModeInput != "Delta" ? neutralValueTextColorInput :
-                         rowBuy > rowSell ? buyValueTextColorInput : rowSell > rowBuy ? sellValueTextColorInput : neutralValueTextColorInput
-                    string sellBoxText =
-                         showSellValue ? format_footprint_value(rowSell, footprintNumberFormatInput) + " " :
-                         showCombinedSplitValue and combinedValueOnSell ? summaryText : ""
-                    string buyBoxText =
-                         showBuyValue ? " " + format_footprint_value(rowBuy, footprintNumberFormatInput) :
-                         showCombinedSplitValue and not combinedValueOnSell ? summaryText : ""
-                    color sellBoxTextColor = profile_text_colour(sellFill, showSideValues ? sellValueTextColorInput : summaryTextColor, profileAutoTextContrastInput)
-                    color buyBoxTextColor = profile_text_colour(buyFill, showSideValues ? buyValueTextColorInput : summaryTextColor, profileAutoTextContrastInput)
-                    string sellBoxTextAlignment = showSideValues ? text.align_right : text.align_center
-                    string buyBoxTextAlignment = showSideValues ? text.align_left : text.align_center
-                    if profileDisplayModeInput == "Buy / Sell Split" and rowSell > 0
-                        box sellBox = box.new(
-                             profileCenterIndex - math.max(sellWidth, 1), drawHigh,
-                             profileCenterIndex, drawLow,
-                             xloc = xloc.bar_index,
-                             bgcolor = sellFill,
-                             border_color = color.new(profileSellColorInput, 100),
-                             border_width = 0,
-                             text = sellBoxText,
-                             text_size = footprintValueTextSizeInput,
-                             text_color = sellBoxTextColor,
-                             text_halign = sellBoxTextAlignment,
-                             text_valign = text.align_center,
-                             text_wrap = text.wrap_none,
-                             text_font_family = font.family_monospace)
-                        sessionProfileBoxes.push(sellBox)
-                    if profileDisplayModeInput == "Buy / Sell Split" and rowBuy > 0
-                        box buyBox = box.new(
-                             profileCenterIndex, drawHigh,
-                             profileCenterIndex + math.max(buyWidth, 1), drawLow,
-                             xloc = xloc.bar_index,
-                             bgcolor = buyFill,
-                             border_color = color.new(profileBuyColorInput, 100),
-                             border_width = 0,
-                             text = buyBoxText,
-                             text_size = footprintValueTextSizeInput,
-                             text_color = buyBoxTextColor,
-                             text_halign = buyBoxTextAlignment,
-                             text_valign = text.align_center,
-                             text_wrap = text.wrap_none,
-                             text_font_family = font.family_monospace)
-                        sessionProfileBoxes.push(buyBox)
-                    if profileDisplayModeInput != "Buy / Sell Split" and rowTotal > 0
-                        color profileRowColor = profileDisplayModeInput == "Delta Dominance" ? dominanceColor : profileTotalColorInput
-                        color totalFill = profile_fill(profileRowColor, profileColourModeInput, rowTransparency)
-                        bool showTotalBoxText = showFootprintValuesInput and totalWidth >= valueWidthMinimum * (footprintValueModeInput == "Sell × Buy" ? 2 : 1)
-                        box totalBox = box.new(
-                             profileRightIndex - math.max(totalWidth, 1), drawHigh,
-                             profileRightIndex, drawLow,
-                             xloc = xloc.bar_index,
-                             bgcolor = totalFill,
-                             border_color = color.new(profileRowColor, 100),
-                             border_width = 0,
-                             text = showTotalBoxText ? summaryText : "",
-                             text_size = footprintValueTextSizeInput,
-                             text_color = profile_text_colour(totalFill, summaryTextColor, profileAutoTextContrastInput),
-                             text_halign = text.align_center,
-                             text_valign = text.align_center,
-                             text_wrap = text.wrap_none,
-                             text_font_family = font.family_monospace)
-                        sessionProfileBoxes.push(totalBox)
+                    bool splitProfile = profileDisplayModeInput == "Buy / Sell Split"
+                    color profileRowColor = profileDisplayModeInput == "Delta Dominance" ? dominanceColor : profileTotalColorInput
+                    for side = 0 to (splitProfile ? 1 : 0)
+                        bool sellSide = side == 0
+                        float amount = splitProfile ? (sellSide ? rowSell : rowBuy) : rowTotal
+                        if amount > 0
+                            int boxLeft = splitProfile ? (sellSide ? profileCenterIndex - math.max(sellWidth, 1) : profileCenterIndex) : profileRightIndex - math.max(totalWidth, 1)
+                            int boxRight = splitProfile ? (sellSide ? profileCenterIndex : profileCenterIndex + math.max(buyWidth, 1)) : profileRightIndex
+                            color fill = profile_fill(splitProfile ? (sellSide ? profileSellColorInput : profileBuyColorInput) : profileRowColor, profileColourModeInput, rowTransparency)
+                            sessionProfileBoxes.push(box.new(boxLeft, drawHigh, boxRight, drawLow, xloc = xloc.bar_index, bgcolor = fill, border_color = na, border_width = 0))
 
     // ----------------------------------------------------------------------------
     // Profile-local auction markers
     // -----------------------------------------------------------------------------
     // POC and value-area structure stay beside the histogram by default so price
     // remains the chart's primary visual. Exact values stay in dashboard/data.
-    var line currentPocGuide = na
-    var line currentVahGuide = na
-    var line currentValGuide = na
-    var line currentValueAreaBracket = na
-    var line currentMeanGuide = na
-    var label currentPocLabel = na
-    var label currentVahLabel = na
-    var label currentValLabel = na
-    var label previousPocLabel = na
-
+    var array<line> auctionLines = array.new<line>(5, na)
+    var array<label> auctionLabels = array.new<label>(4, na)
     if barstate.islast
-        bool hasCurrentAuction = profileActive and not na(sessionPoc) and not na(sessionVah) and not na(sessionVal)
-        int pocEndIndex = profileRightIndex + 1
-        int bracketIndex = profileRightIndex + 2
-        int levelLabelIndex = profileRightIndex + 3
-        bool showPocLine = hasCurrentAuction and pocDisplayModeInput != "Hidden" and pocDisplayModeInput != "Label only"
-        if showPocLine
-            int pocStartIndex =
-                 pocDisplayModeInput == "Extended line" ? bar_index :
-                 pocDisplayModeInput == "Short dotted line" ? profileRightIndex - 4 : profileRightIndex - 2
-            string selectedPocLineStyle = pocDisplayModeInput == "Short dotted line" ? line.style_dotted : line.style_solid
-            int selectedPocWidth = pocDisplayModeInput == "Edge notch" ? 2 : 1
-            if na(currentPocGuide)
-                currentPocGuide := line.new(pocStartIndex, sessionPoc, pocEndIndex, sessionPoc, xloc = xloc.bar_index, color = color.new(profilePocColor, 18), width = selectedPocWidth, style = selectedPocLineStyle)
+        bool ready = profileActive and not na(sessionPoc) and not na(sessionVah) and not na(sessionVal)
+        bool bracket = ready and showValueAreaBracketInput
+        int edge = profileRightIndex + 2
+        int pocLeft = pocDisplayModeInput == "Extended line" ? bar_index : pocDisplayModeInput == "Short dotted line" ? profileRightIndex - 4 : profileRightIndex - 2
+        array<bool> visible = array.from(ready and pocDisplayModeInput != "Hidden" and pocDisplayModeInput != "Label only", bracket, bracket, bracket, ready and showProfileMeanInput and not na(sessionProfileMean))
+        array<int> lefts = array.from(pocLeft, profileRightIndex, profileRightIndex, edge, profileRightIndex - 3)
+        array<int> rights = array.from(profileRightIndex + 1, edge, edge, edge, profileRightIndex)
+        array<float> bottoms = array.from(sessionPoc, sessionVah, sessionVal, sessionVal, sessionProfileMean)
+        array<float> tops = array.from(sessionPoc, sessionVah, sessionVal, sessionVah, sessionProfileMean)
+        for i = 0 to 4
+            line drawing = auctionLines.get(i)
+            if visible.get(i)
+                if na(drawing)
+                    drawing := line.new(lefts.get(i), bottoms.get(i), rights.get(i), tops.get(i), xloc = xloc.bar_index)
+                    auctionLines.set(i, drawing)
+                line.set_xy1(drawing, lefts.get(i), bottoms.get(i))
+                line.set_xy2(drawing, rights.get(i), tops.get(i))
+                line.set_color(drawing, i == 0 ? color.new(profilePocColor, 18) : i == 4 ? color.new(chart.fg_color, 72) : color.new(valueAreaColorInput, 52))
+                line.set_style(drawing, i == 4 or (i == 0 and pocDisplayModeInput == "Short dotted line") ? line.style_dotted : line.style_solid)
+                line.set_width(drawing, i == 0 and pocDisplayModeInput == "Edge notch" ? 2 : 1)
             else
-                line.set_xy1(currentPocGuide, pocStartIndex, sessionPoc)
-                line.set_xy2(currentPocGuide, pocEndIndex, sessionPoc)
-                line.set_color(currentPocGuide, color.new(profilePocColor, 18))
-                line.set_style(currentPocGuide, selectedPocLineStyle)
-                line.set_width(currentPocGuide, selectedPocWidth)
-        else if not na(currentPocGuide)
-            line.delete(currentPocGuide)
-            currentPocGuide := na
-
-        bool showValueAreaBracket = hasCurrentAuction and showValueAreaBracketInput
-        if showValueAreaBracket
-            color bracketColor = color.new(valueAreaColorInput, 52)
-            if na(currentValueAreaBracket)
-                currentVahGuide := line.new(profileRightIndex, sessionVah, bracketIndex, sessionVah, xloc = xloc.bar_index, color = bracketColor)
-                currentValGuide := line.new(profileRightIndex, sessionVal, bracketIndex, sessionVal, xloc = xloc.bar_index, color = bracketColor)
-                currentValueAreaBracket := line.new(bracketIndex, sessionVal, bracketIndex, sessionVah, xloc = xloc.bar_index, color = bracketColor)
+                line.delete(drawing)
+                auctionLines.set(i, na)
+        array<bool> labelsVisible = array.from(ready and (pocDisplayModeInput == "Label only" or (showAuctionLabelsInput and pocDisplayModeInput != "Hidden")), bracket and showAuctionLabelsInput, bracket and showAuctionLabelsInput, showPreviousPocInput and showAuctionLabelsInput and not na(previousSessionPoc))
+        array<float> prices = array.from(sessionPoc, sessionVah, sessionVal, previousSessionPoc)
+        array<string> names = str.split("POC |VAH |VAL |pPOC ", "|")
+        for i = 0 to 3
+            label tag = auctionLabels.get(i)
+            if labelsVisible.get(i)
+                if na(tag)
+                    tag := label.new(na, na, "", xloc = xloc.bar_index, style = label.style_label_left, size = profileLevelTextSizeInput)
+                    auctionLabels.set(i, tag)
+                label.set_xy(tag, i == 3 ? bar_index + 1 : profileRightIndex + 3, prices.get(i))
+                label.set_text(tag, names.get(i) + format_price(prices.get(i)))
+                label.set_color(tag, color.new(chart.bg_color, 10))
+                label.set_textcolor(tag, chart.fg_color)
             else
-                line.set_xy1(currentVahGuide, profileRightIndex, sessionVah)
-                line.set_xy2(currentVahGuide, bracketIndex, sessionVah)
-                line.set_color(currentVahGuide, bracketColor)
-                line.set_xy1(currentValGuide, profileRightIndex, sessionVal)
-                line.set_xy2(currentValGuide, bracketIndex, sessionVal)
-                line.set_color(currentValGuide, bracketColor)
-                line.set_xy1(currentValueAreaBracket, bracketIndex, sessionVal)
-                line.set_xy2(currentValueAreaBracket, bracketIndex, sessionVah)
-                line.set_color(currentValueAreaBracket, bracketColor)
-        else
-            if not na(currentVahGuide)
-                line.delete(currentVahGuide)
-                currentVahGuide := na
-            if not na(currentValGuide)
-                line.delete(currentValGuide)
-                currentValGuide := na
-            if not na(currentValueAreaBracket)
-                line.delete(currentValueAreaBracket)
-                currentValueAreaBracket := na
-
-        if hasCurrentAuction and showProfileMeanInput and not na(sessionProfileMean)
-            if na(currentMeanGuide)
-                currentMeanGuide := line.new(profileRightIndex - 3, sessionProfileMean, profileRightIndex, sessionProfileMean, xloc = xloc.bar_index, color = color.new(chart.fg_color, 72), style = line.style_dotted)
-            else
-                line.set_xy1(currentMeanGuide, profileRightIndex - 3, sessionProfileMean)
-                line.set_xy2(currentMeanGuide, profileRightIndex, sessionProfileMean)
-        else if not na(currentMeanGuide)
-            line.delete(currentMeanGuide)
-            currentMeanGuide := na
-
-        bool showPocLabel = hasCurrentAuction and (pocDisplayModeInput == "Label only" or (showAuctionLabelsInput and pocDisplayModeInput != "Hidden"))
-        if showPocLabel
-            if na(currentPocLabel)
-                currentPocLabel := label.new(levelLabelIndex, sessionPoc, "POC " + format_price(sessionPoc), xloc = xloc.bar_index, style = label.style_label_left, color = color.new(chart.bg_color, 10), textcolor = chart.fg_color, size = profileLevelTextSizeInput)
-            else
-                label.set_xy(currentPocLabel, levelLabelIndex, sessionPoc)
-                label.set_text(currentPocLabel, "POC " + format_price(sessionPoc))
-                label.set_color(currentPocLabel, color.new(chart.bg_color, 10))
-                label.set_textcolor(currentPocLabel, chart.fg_color)
-        else if not na(currentPocLabel)
-            label.delete(currentPocLabel)
-            currentPocLabel := na
-
-        bool showValueAreaLabels = showValueAreaBracket and showAuctionLabelsInput
-        if showValueAreaLabels
-            if na(currentVahLabel)
-                currentVahLabel := label.new(levelLabelIndex, sessionVah, "VAH " + format_price(sessionVah), xloc = xloc.bar_index, style = label.style_label_left, color = color.new(chart.bg_color, 10), textcolor = chart.fg_color, size = profileLevelTextSizeInput)
-                currentValLabel := label.new(levelLabelIndex, sessionVal, "VAL " + format_price(sessionVal), xloc = xloc.bar_index, style = label.style_label_left, color = color.new(chart.bg_color, 10), textcolor = chart.fg_color, size = profileLevelTextSizeInput)
-            else
-                label.set_xy(currentVahLabel, levelLabelIndex, sessionVah)
-                label.set_text(currentVahLabel, "VAH " + format_price(sessionVah))
-                label.set_xy(currentValLabel, levelLabelIndex, sessionVal)
-                label.set_text(currentValLabel, "VAL " + format_price(sessionVal))
-        else
-            if not na(currentVahLabel)
-                label.delete(currentVahLabel)
-                currentVahLabel := na
-            if not na(currentValLabel)
-                label.delete(currentValLabel)
-                currentValLabel := na
-
-        if showPreviousPocInput and showAuctionLabelsInput and not na(previousSessionPoc)
-            if na(previousPocLabel)
-                previousPocLabel := label.new(bar_index + 1, previousSessionPoc, "pPOC " + format_price(previousSessionPoc), xloc = xloc.bar_index, style = label.style_label_left, color = color.new(chart.bg_color, 10), textcolor = chart.fg_color, size = profileLevelTextSizeInput)
-            else
-                label.set_xy(previousPocLabel, bar_index + 1, previousSessionPoc)
-                label.set_text(previousPocLabel, "pPOC " + format_price(previousSessionPoc))
-        else if not na(previousPocLabel)
-            label.delete(previousPocLabel)
-            previousPocLabel := na
+                label.delete(tag)
+                auctionLabels.set(i, na)
     0
 
 draw_session_profile()
@@ -2725,6 +2984,19 @@ plot(cvdStrategySignal, "CVD strategy signal", display = display.data_window)
 float cvdStrategyStop = cvdStrategySignal == 1.0 ? low[divergencePivotEffective] : cvdStrategySignal == -1.0 ? high[divergencePivotEffective] : na
 plot(cvdStrategyStop, "CVD strategy pivot stop", display = display.data_window)
 
+// Exact pressure-body grade and table bias for the linked EMA strategy.
+// Grade: 0 neutral, +/-1 weak, +/-2 directional, +/-3 strong; na unavailable.
+// Bias: -1 SHORT, 0 NEUTRAL, 1 LONG; na unavailable. No developing-bar export.
+plot(barstate.isconfirmed and candleNativeReady ? candleGrade : na, "Pressure strategy grade", display = display.data_window)
+plot(barstate.isconfirmed and directionalBias != 9 ? directionalBias : na, "Pressure strategy bias", display = display.data_window)
+
+// Names form the public V1.2 contract. "15m" is the default; consumers must
+// manually match Delta zone period if changed. Disabled zones fail closed.
+plot(showPressureZonesInput ? completedZoneExport.get(0) : na, "DevTrader Last Completed 15m Delta", display = display.data_window)
+plot(showPressureZonesInput ? completedZoneExport.get(1) : na, "DevTrader Last Completed 15m Price Change", display = display.data_window)
+plot(showPressureZonesInput ? completedZoneExport.get(2) : na, "DevTrader Last Completed 15m Close Time", display = display.data_window)
+plot(showPressureZonesInput ? completedZoneExport.get(3) : 0.0, "DevTrader Last Completed 15m Data Valid", display = display.data_window)
+
 // ----------------------------------------------------------------------------
 // Professional dashboard
 // ----------------------------------------------------------------------------
@@ -2765,131 +3037,174 @@ string qualityText =
      profileBinLimitHit ? "PROFILE BIN LIMIT REACHED" :
      profileActive and not sessionBarAligned ? "SESSION BOUNDARY STRADDLED" :
      sessionMissingDataBars > 0 or dailyMissingDataBars > 0 ? "PRESSURE DATA GAPS" :
+     not dayOpeningObserved or (hasSessionPressure and not sessionOpeningObserved) ? "PARTIAL PRESSURE HISTORY" :
      profileIncomplete ? "PARTIAL PROFILE" :
      mixedPressureSource ? "MIXED SOURCES" :
      profileContainsEstimate or sessionContainsEstimate or dailyContainsEstimate ? "ESTIMATE · NOT BID/ASK" :
      useNative ? "CLASSIFIED INTRABAR" : "CHECK SYMBOL / PLAN / HISTORY"
 color qualityColor = not chart.is_standard or not hasOrderFlowData or profileBinLimitHit or (profileActive and not sessionBarAligned) or sessionMissingDataBars > 0 or dailyMissingDataBars > 0 ? negativeDeltaColorInput : profileIncomplete or useFallback or profileContainsEstimate or sessionContainsEstimate or dailyContainsEstimate ? pocColorInput : positiveDeltaColorInput
 
-string candlePressureTooltip = "Relative volume " + participationText + " · Delta z-score " + (na(deltaZScore) ? "—" : str.tostring(deltaZScore, "#.00")) + " · Bar POC " + format_price(barPoc) + "\nImbalances buy/sell " + imbalanceText + ". Strong candle pressure also requires the configured relative-volume threshold."
-string sessionPressureTooltip = "Configured session classified bars " + str.tostring(sessionPressureBars) + " · Missing " + str.tostring(sessionMissingDataBars) + " · Positive/negative delta bars " + str.tostring(sessionPositiveDeltaBars) + "/" + str.tostring(sessionNegativeDeltaBars) + " · Max/min candle delta " + format_signed_volume(sessionMaximumBarDelta) + "/" + format_signed_volume(sessionMinimumBarDelta) + "\nDPOC/pPOC " + profilePocText + " · Value area " + format_price(sessionVal) + "—" + format_price(sessionVah) + "."
-string dailyPressureTooltip = "Calendar day in " + profileTimezone + " · Classified bars " + str.tostring(dailyPressureBars) + " · Missing " + str.tostring(dailyMissingDataBars) + " · Positive/negative delta bars " + str.tostring(dailyPositiveDeltaBars) + "/" + str.tostring(dailyNegativeDeltaBars) + " · Max/min candle delta " + format_signed_volume(dailyMaximumBarDelta) + "/" + format_signed_volume(dailyMinimumBarDelta) + "."
-string previousDayPressureTooltip = "Last completed calendar day · Classified bars " + str.tostring(previousDayPressureBars) + " · Missing " + str.tostring(previousDayMissingDataBars) + (previousDayContainsEstimate ? " · Includes LTF estimates." : ".") + " Use this as completed-day context; the current day is still developing."
+string candlePressureTooltip = "RVOL " + participationText + " · Δ z-score " + (na(deltaZScore) ? "—" : str.tostring(deltaZScore, "#.00")) + " · POC " + format_price(barPoc) + "\nImbalances buy/sell " + imbalanceText + ". Strong requires RVOL."
+horizon_stats(int bars, int missing, int positive, int negative, float maximum, float minimum) =>
+    "Bars " + str.tostring(bars) + "; missing " + str.tostring(missing) + "; Δ +/− bars " + str.tostring(positive) + "/" + str.tostring(negative) + "; Δ max/min " + format_signed_volume(maximum) + "/" + format_signed_volume(minimum)
 
-var table professionalDashboard = table.new(
-     resolve_dashboard_position(dashboardPositionInput),
-     6,
-     7,
-     bgcolor = dashboardBackgroundInput,
-     frame_color = color.new(dashboardTextInput, 70),
-     frame_width = 1,
-     border_color = color.new(dashboardTextInput, 88),
-     border_width = 1)
+string sessionPressureTooltip = horizon_stats(sessionPressureBars, sessionMissingDataBars, sessionPositiveDeltaBars, sessionNegativeDeltaBars, sessionMaximumBarDelta, sessionMinimumBarDelta) + "\nDPOC/pPOC " + profilePocText + "; VA " + format_price(sessionVal) + "–" + format_price(sessionVah)
+string dailyPressureTooltip = horizon_stats(dailyPressureBars, dailyMissingDataBars, dailyPositiveDeltaBars, dailyNegativeDeltaBars, dailyMaximumBarDelta, dailyMinimumBarDelta)
 
-if barstate.isfirst
-    table.merge_cells(professionalDashboard, 0, 0, 1, 0)
-    table.merge_cells(professionalDashboard, 2, 0, 3, 0)
-    table.merge_cells(professionalDashboard, 4, 0, 5, 0)
+string previousDayPressureTooltip = "Prior completed day: " + str.tostring(previousDayPressureBars) + " bars; missing " + str.tostring(previousDayMissingDataBars) + (previousDayContainsEstimate ? "; includes LTF estimates." : ".") + " Today is developing."
 
-if barstate.islast
-    table.clear(professionalDashboard, 0, 0, 5, 6)
-    if showDashboardInput
-        table.cell(professionalDashboard, 0, 0, "DEVTRADER · PRESSURE", bgcolor = dashboardHeaderInput, text_color = color.white, text_size = dashboardSizeInput, text_halign = text.align_center, text_font_family = font.family_monospace, text_formatting = text.format_bold, tooltip = "Direct classified-volume pressure for the current candle, configured session and calendar day.")
-        table.cell(professionalDashboard, 2, 0, dataSourceText, bgcolor = color.new(dataSourceColor, 78), text_color = dataSourceColor, text_size = dashboardSizeInput, text_halign = text.align_center, text_font_family = font.family_monospace, text_formatting = text.format_bold, tooltip = "TradingView Footprint and LTF Estimate both classify volume from intrabar price movement. Neither is an exchange bid/ask aggressor flag.")
-        table.cell(professionalDashboard, 4, 0, barStateText, bgcolor = color.new(barStateColor, 88), text_color = barStateColor, text_size = dashboardSizeInput, text_halign = text.align_center, text_font_family = font.family_monospace, tooltip = "Realtime footprint values can change until the chart candle confirms.")
+bool samePressureWindow = same_pressure_window(profileSessionInput, lastConfiguredSessionId, activePressureDay)
+string sessionWindowText = str.substring(profileSessionInput, 0, 2) + ":" + str.substring(profileSessionInput, 2, 4) + "–" + str.substring(profileSessionInput, 5, 7) + ":" + str.substring(profileSessionInput, 7, 9)
+string horizonExplanation = "Session: " + sessionWindowText + " " + profileTimezone + "; start " + (na(lastConfiguredSessionId) ? "—" : str.format_time(lastConfiguredSessionId, "dd MMM HH:mm", profileTimezone)) + ". Calendar day: 00:00–00:00 " + profileTimezone + ". " + (samePressureWindow ? "Same window/reset: equal totals expected." : "Different windows may match without outside volume.") + " * = gaps/partial opening. Totals live. CVD reset: see Flow Context."
+sessionPressureTooltip += "\n" + horizonExplanation + (sessionOpeningObserved ? "" : "\nPartial: opening not observed.")
+dailyPressureTooltip += "\n" + horizonExplanation + (dayOpeningObserved ? "" : "\nPartial: midnight not observed.")
+previousDayPressureTooltip += "\n" + (na(previousPressureDay) ? "No prior day" : str.format_time(previousPressureDay, "dd MMM", profileTimezone)) + (previousDayOpeningObserved ? "" : " · Partial opening history")
 
-        array<string> pressureHeaders = array.from("HORIZON", "BUY VOL / SELL VOL", "DELTA %", "DELTA", "CLASSIFIED VOL", "PRESSURE")
-        for column = 0 to 5
-            table.cell(professionalDashboard, column, 1, pressureHeaders.get(column), bgcolor = color.new(dashboardHeaderInput, 20), text_color = color.white, text_size = dashboardSizeInput, text_halign = column == 0 ? text.align_left : text.align_right, text_font_family = font.family_monospace, text_formatting = text.format_bold)
-
-        pressure_matrix_row(professionalDashboard, 2, "CANDLE", buyVolume, sellVolume, totalVolume, volumeDelta, deltaPercent, candlePressureState, candlePressureColor, dashboardSizeInput, dashboardBackgroundInput, dashboardTextInput, candlePressureTooltip)
-        pressure_matrix_row(professionalDashboard, 3, "SESSION", sessionBuyVolume, sessionSellVolume, sessionTotalVolume, sessionCvd, sessionDeltaPercent, sessionPressureState, sessionPressureColor, dashboardSizeInput, dashboardBackgroundInput, dashboardTextInput, sessionPressureTooltip)
-        pressure_matrix_row(professionalDashboard, 4, "DAY", dailyBuyVolume, dailySellVolume, dailyTotalVolume, dailyCvd, dailyDeltaPercent, dailyPressureState, dailyPressureColor, dashboardSizeInput, dashboardBackgroundInput, dashboardTextInput, dailyPressureTooltip)
-        pressure_matrix_row(professionalDashboard, 5, "PREV DAY", previousDayBuyVolume, previousDaySellVolume, previousDayTotalVolume, previousDayDelta, previousDayDeltaPercent, previousDayPressureState, previousDayPressureColor, dashboardSizeInput, dashboardBackgroundInput, dashboardTextInput, previousDayPressureTooltip)
-
-        if showDashboardContextInput
-            table.cell(professionalDashboard, 0, 6, "FLOW", bgcolor = color.new(dashboardHeaderInput, 35), text_color = color.white, text_size = dashboardSizeInput, text_halign = text.align_left, text_font_family = font.family_monospace, text_formatting = text.format_bold, tooltip = "Qualified candle event after delta, participation and confirmation filters.")
-            table.cell(professionalDashboard, 1, 6, orderFlowRead, bgcolor = color.new(orderFlowReadColor, 89), text_color = orderFlowReadColor, text_size = dashboardSizeInput, text_halign = text.align_left, text_font_family = font.family_monospace, tooltip = "Pressure describes executed-volume behavior; it is not a standalone trade signal.")
-            table.cell(professionalDashboard, 2, 6, "AUCTION", bgcolor = color.new(dashboardHeaderInput, 35), text_color = color.white, text_size = dashboardSizeInput, text_halign = text.align_left, text_font_family = font.family_monospace, text_formatting = text.format_bold, tooltip = "Location relative to the developing session value area.")
-            table.cell(professionalDashboard, 3, 6, auctionText, bgcolor = color.new(auctionColor, 91), text_color = auctionColor, text_size = dashboardSizeInput, text_halign = text.align_left, text_font_family = font.family_monospace, tooltip = "DPOC " + format_price(sessionPoc) + " · VAH " + format_price(sessionVah) + " · VAL " + format_price(sessionVal) + ". Outside value still requires acceptance; inside value is usually two-sided trade.")
-            table.cell(professionalDashboard, 4, 6, "QUALITY", bgcolor = color.new(dashboardHeaderInput, 35), text_color = color.white, text_size = dashboardSizeInput, text_halign = text.align_left, text_font_family = font.family_monospace, text_formatting = text.format_bold, tooltip = "Data provenance and chart compatibility.")
-            table.cell(professionalDashboard, 5, 6, qualityText, bgcolor = color.new(qualityColor, 89), text_color = qualityColor, text_size = dashboardSizeInput, text_halign = text.align_left, text_font_family = font.family_monospace, tooltip = "Use standard candles. Directional volume is classified from intrabar price movement, not true exchange aggressor flags. Historical footprint precision can differ from realtime precision.")
-
-// Separate compact checklist: disabling the large pressure matrix hides no setup state.
-// Keep this script's tables apart when both panels select the same corner.
-string checklistPosition = showDashboardInput and ictPanelPositionInput == dashboardPositionInput ? (ictPanelPositionInput == "Top right" ? "Bottom right" : ictPanelPositionInput == "Bottom right" ? "Top right" : ictPanelPositionInput == "Top left" ? "Bottom left" : "Top left") : ictPanelPositionInput
+// Allocate every panel through one constructor; hidden panels consume no anchor.
 int checklistRows = compactChecklist ? 14 : 16
-var table ictPanel = table.new(resolve_dashboard_position(checklistPosition), 3, checklistRows, bgcolor = dashboardBackgroundInput, frame_color = color.new(dashboardTextInput, 65), frame_width = 1)
+var array<table> panels = array.new<table>(8, na)
+if barstate.isfirst
+    array<bool> enabled = array.from(singleTable, separateTables and showDashboardInput, separateTables and showPressureContextInput and showPressureZonesInput, separateTables and enableIctInput and showIctPanelInput, separateTables and showQualityBadgeInput, separateTables and showFlowReadoutInput, separateTables and showProfileAuditInput, showDirectionalBiasInput and tableViewInput != "Hidden")
+    array<string> anchors = array.from(deskPositionInput, dashboardPositionInput, pressureContextPositionInput, ictPanelPositionInput, badgePositionInput, flowReadoutPositionInput, profileAuditPositionInput, directionalBiasPositionInput)
+    array<int> rows = array.from(16, 10, 10, checklistRows, 1, 4, 8, 1)
+    for i = 0 to 7
+        if enabled.get(i)
+            panels.set(i, table.new(resolve_dashboard_position(anchors.get(i)), i == 4 or i == 5 ? 1 : 2, rows.get(i), frame_color = color.new(dashboardTextInput, 65), frame_width = i == 0 ? 1 : 0))
+table mainDesk = panels.get(0)
+table professionalDashboard = panels.get(1)
+table contextPanel = panels.get(2)
+table ictPanel = panels.get(3)
+table qualityBadge = panels.get(4)
+table flowReadout = panels.get(5)
 
-var table qualityBadge = table.new(badgePositionInput == "Top center" ? position.top_center : position.bottom_center, 1, 5)
-var line previousVahLine = na
-var line previousValLine = na
-var label previousVahLabel = na
-var label previousValLabel = na
 if barstate.islast
-    if showPriorValueInput and not na(previousSessionVah) and not na(previousSessionVal)
-        color priorColor = previousProfileUsable ? valueAreaColorInput : color.gray
-        int knownFromBar = math.max(nz(previousProfileKnownBar, bar_index), bar_index - 4999)
-        if na(previousVahLine)
-            previousVahLine := line.new(knownFromBar, previousSessionVah, bar_index + 4, previousSessionVah, style = line.style_dashed)
-            previousValLine := line.new(knownFromBar, previousSessionVal, bar_index + 4, previousSessionVal, style = line.style_dashed)
-            previousVahLabel := label.new(bar_index + 4, previousSessionVah, "", style = label.style_label_left, size = size.tiny)
-            previousValLabel := label.new(bar_index + 4, previousSessionVal, "", style = label.style_label_left, size = size.tiny)
-        line.set_xy1(previousVahLine, knownFromBar, previousSessionVah)
-        line.set_xy2(previousVahLine, bar_index + 4, previousSessionVah)
-        line.set_xy1(previousValLine, knownFromBar, previousSessionVal)
-        line.set_xy2(previousValLine, bar_index + 4, previousSessionVal)
-        line.set_color(previousVahLine, color.new(priorColor, 60))
-        line.set_color(previousValLine, color.new(priorColor, 60))
-        label.set_xy(previousVahLabel, bar_index + 4, previousSessionVah)
-        label.set_xy(previousValLabel, bar_index + 4, previousSessionVal)
-        string priorSuffix = (fixedProfileEngine ? " · 1m est." : "") + (previousProfileUsable ? "" : " · INCOMPLETE")
-        label.set_text(previousVahLabel, "Prior " + profileResetInput + " VAH " + format_price(previousSessionVah) + priorSuffix)
-        label.set_text(previousValLabel, "Prior " + profileResetInput + " VAL " + format_price(previousSessionVal) + priorSuffix)
-        label.set_color(previousVahLabel, color.new(priorColor, 90))
-        label.set_color(previousValLabel, color.new(priorColor, 90))
-        label.set_textcolor(previousVahLabel, priorColor)
-        label.set_textcolor(previousValLabel, priorColor)
-    else
-        line.delete(previousVahLine)
-        line.delete(previousValLine)
-        label.delete(previousVahLabel)
-        label.delete(previousValLabel)
-        previousVahLine := na
-        previousValLine := na
-        previousVahLabel := na
-        previousValLabel := na
+    if showDirectionalBiasInput and tableViewInput != "Hidden"
+        string biasText = directionalBias == 1 ? "LONG" : directionalBias == -1 ? "SHORT" : directionalBias == 0 ? "NEUTRAL" : "UNAVAILABLE"
+        color biasColor = directionalBias == 1 ? color.green : directionalBias == -1 ? color.red : color.gray
+        string biasCaption = (biasTimeframeInput == "" ? timeframe.period : biasTimeframeInput) + " · EMA " + str.tostring(biasEmaLengthInput)
+        string biasDetail = not directionalBiasSupported ? "Use standard candles and a bias timeframe equal to or higher than the chart." : "Bias timeframe: " + (biasTimeframeInput == "" ? timeframe.period : biasTimeframeInput) + " (numeric timeframes are minutes)\nLast confirmed close: " + format_price(biasClose) + "\nEMA " + str.tostring(biasEmaLengthInput) + ": " + format_price(biasEma) + "\nEMA " + str.tostring(biasSlopeLookbackInput) + " completed bias candles earlier: " + format_price(biasEarlierEma) + "\nCandle closed: " + (na(biasClosedAt) ? "Unavailable" : str.format_time(biasClosedAt, "dd MMM HH:mm", profileTimezone)) + " · " + profileTimezone + "\nLONG: close > EMA and EMA rising. SHORT: close < EMA and EMA falling. Otherwise NEUTRAL. Developing candle excluded."
+        table.cell(panels.get(7), 0, 0, biasCaption, bgcolor = dashboardHeaderInput, text_color = color.white, text_size = size.small, tooltip = biasDetail)
+        table.cell(panels.get(7), 1, 0, biasText, bgcolor = dashboardBackgroundInput, text_color = biasColor, text_size = size.small, tooltip = biasDetail)
+    if singleTable
+        table.clear(mainDesk, 0, 0, 1, 15)
+        desk_row(mainDesk, 0, "DEVTRADER", tableViewInput, "Settings → 0A. " + UI_BUILD, dashboardTextInput, deskSizeInput)
+    bool overview = tableViewInput == "Overview"
+    bool pressureView = tableViewInput == "Pressure" or (separateTables and showDashboardInput)
+    if overview or pressureView
+        table panel = singleTable ? mainDesk : professionalDashboard
+        string textSize = singleTable ? deskSizeInput : dashboardSizeInput
+        desk_row(panel, 0, "DEVTRADER", overview ? "Overview · details on hover" : "Pressure · " + barStateText, UI_BUILD + "\n" + horizonExplanation, dashboardTextInput, textSize)
+        desk_row(panel, 1, "Data / clock", (useNative ? "Native proxy" : useFallback ? "LTF estimate" : "No flow") + " · " + profileTimezone, qualityText + "\n" + dataSourceText + ". Price classified; not aggressor flags. Profile: " + sessionEngineInput, qualityColor, textSize)
+        array<string> horizons = array.from(overview or barstate.isconfirmed ? "Candle · closed" : "Candle · live", samePressureWindow ? "Session = Day" : "Session", "Calendar day", "Prior day")
+        array<float> buys = array.from(buyVolume, sessionBuyVolume, dailyBuyVolume, previousDayBuyVolume)
+        array<float> sells = array.from(sellVolume, sessionSellVolume, dailySellVolume, previousDaySellVolume)
+        array<float> totals = array.from(totalVolume, sessionTotalVolume, dailyTotalVolume, previousDayTotalVolume)
+        array<float> deltas = array.from(volumeDelta, sessionCvd, dailyCvd, previousDayDelta)
+        array<float> percents = array.from(deltaPercent, sessionDeltaPercent, dailyDeltaPercent, previousDayDeltaPercent)
+        array<string> states = array.from(candlePressureState, sessionPressureState, dailyPressureState, previousDayPressureState)
+        array<bool> incomplete = array.from(not hasOrderFlowData, sessionMissingDataBars > 0 or not sessionOpeningObserved, dailyMissingDataBars > 0 or not dayOpeningObserved, previousDayMissingDataBars > 0 or not previousDayOpeningObserved)
+        array<color> hues = array.from(candlePressureColor, sessionPressureColor, dailyPressureColor, previousDayPressureColor)
+        array<string> details = array.from(candlePressureTooltip, sessionPressureTooltip, dailyPressureTooltip, previousDayPressureTooltip)
+        int nextRow = 2
+        for horizon = 0 to 3
+            if not (horizon == 2 and samePressureWindow)
+                string amounts = "Buy " + format_volume(buys.get(horizon)) + " / Sell " + format_volume(sells.get(horizon))
+                string reading = "Δ " + format_percent(percents.get(horizon)) + " · " + format_signed_volume(deltas.get(horizon))
+                string detail = amounts + "; total " + format_volume(totals.get(horizon)) + "\n" + states.get(horizon) + "\n" + details.get(horizon)
+                bool closedCandle = overview and horizon == 0
+                desk_row(panel, nextRow, horizons.get(horizon) + (incomplete.get(horizon) ? " *" : ""), closedCandle ? closedPressureSummary : pressureView ? reading + " · B/S " + format_volume(buys.get(horizon)) + "/" + format_volume(sells.get(horizon)) : reading, closedCandle ? closedPressureText + "\n" + closedPressureTooltip : detail, closedCandle ? closedPressureColor : hues.get(horizon), textSize)
+                nextRow += 1
+        if overview
+            desk_row(panel, nextRow, "Zone · " + pressureZonePeriodText + " closed", showPressureZonesInput ? flowValues.get(2) + " · " + flowValues.get(0) : "Pressure Zones off", flowDetails.get(2), dashboardTextInput, textSize)
+            desk_row(panel, nextRow + 1, "VWAP · " + pressureZonePeriodText + " close", showPressureZonesInput ? tradeVwap.get(0) : "Off", tradeVwap.get(1), dashboardTextInput, textSize)
+            array<string> scenarioNames = str.split("Potential trade|Why · last 3 zones|Confirmation|Invalidation", "|")
+            for i = 0 to 3
+                desk_row(panel, nextRow + 2 + i, scenarioNames.get(i), showPressureZonesInput ? tradeValues.get(i) : "Enable Pressure Zones", tradeVwap.get(1), dashboardTextInput, textSize)
+            desk_row(panel, nextRow + 6, "Auction · live", auctionText + " · POC " + format_price(sessionPoc), "VAH " + format_price(sessionVah) + " / VAL " + format_price(sessionVal) + ". " + sessionEngineInput, auctionColor, textSize)
+            desk_row(panel, nextRow + 7, "Data quality", qualityText, horizonExplanation, qualityColor, textSize)
+        else
+            desk_row(panel, nextRow, "Session window", sessionWindowText + " · " + (profileActive ? "Open" : "Closed"), horizonExplanation, dashboardTextInput, textSize)
+            desk_row(panel, nextRow + 1, "Calendar day", "00:00–00:00 · " + profileTimezone, horizonExplanation, dashboardTextInput, textSize)
+            if showDashboardContextInput
+                desk_row(panel, nextRow + 2, "Flow / quality", orderFlowRead, qualityText, orderFlowReadColor, textSize)
+    if tableViewInput == "Flow Context" or (separateTables and showPressureContextInput and showPressureZonesInput)
+        table panel = singleTable ? mainDesk : contextPanel
+        for row = 0 to 9
+            desk_row(panel, row, flowNames.get(row), showPressureZonesInput ? flowValues.get(row) : "Pressure Zones off", flowDetails.get(row), dashboardTextInput, singleTable ? deskSizeInput : pressureContextSizeInput)
+    if tableViewInput == "ICT checklist" and not enableIctInput
+        desk_row(mainDesk, 1, "ICT", "Engine off", "Enable ICT engine for checklist.", dashboardTextInput, deskSizeInput)
 
-    table.clear(qualityBadge, 0, 0, 0, 4)
-    if showQualityBadgeInput
+var array<line> priorValueLines = array.new<line>(2, na)
+var array<label> priorValueLabels = array.new<label>(2, na)
+if barstate.islast
+    bool showPrior = showPriorValueInput and not na(previousSessionVah) and not na(previousSessionVal)
+    color priorColor = previousProfileUsable ? valueAreaColorInput : color.gray
+    int knownFromBar = math.max(nz(previousProfileKnownBar, bar_index), bar_index - 4999)
+    string priorSuffix = (fixedProfileEngine ? " · 1m est." : "") + (previousProfileUsable ? "" : " · INCOMPLETE")
+    for i = 0 to 1
+        line drawing = priorValueLines.get(i)
+        label tag = priorValueLabels.get(i)
+        float price = i == 0 ? previousSessionVah : previousSessionVal
+        if showPrior
+            if na(drawing)
+                drawing := line.new(knownFromBar, price, bar_index + 4, price, style = line.style_dashed)
+                tag := label.new(bar_index + 4, price, "", style = label.style_label_left, size = size.tiny)
+            line.set_xy1(drawing, knownFromBar, price)
+            line.set_xy2(drawing, bar_index + 4, price)
+            line.set_color(drawing, color.new(priorColor, 60))
+            label.set_xy(tag, bar_index + 4, price)
+            label.set_text(tag, "Prior " + profileResetInput + (i == 0 ? " VAH " : " VAL ") + format_price(price) + priorSuffix)
+            label.set_color(tag, color.new(priorColor, 90))
+            label.set_textcolor(tag, priorColor)
+        else
+            line.delete(drawing)
+            label.delete(tag)
+            drawing := na
+            tag := na
+        priorValueLines.set(i, drawing)
+        priorValueLabels.set(i, tag)
+
+    if separateTables and showQualityBadgeInput
+        table.clear(qualityBadge, 0, 0, 0, 0)
         string badgeText = UI_BUILD + " · " + (automaticTuning ? "AUTO " + presetName : "MANUAL") + " · " + (useNative ? "Native proxy" : useFallback ? "Estimate" : "No flow") + "\n" + qualityText + "\nProfile: " + (fixedProfileEngine ? "fixed 1m estimate" : "CHART TF · varies by timeframe") + (fixedProfileEngine and not fixedProfileSupported ? " · UNSUPPORTED CHART" : "")
-        string badgeTooltip = chartDetailInput + "\n" + dataSourceText + "\n" + effectiveSettingsText + "\nVolume type: " + syminfo.volumetype + ". Native footprints are direction-classified, not exchange aggressor flags. The first loaded profile is treated as partial. Confirmed footprints may change after reload. LTF Estimate does not remove this script's Premium/Ultimate requirement."
+        string badgeTooltip = chartDetailInput + "\n" + dataSourceText + "\n" + effectiveSettingsText + "\nVolume type: " + syminfo.volumetype + ". Price proxy, not aggressor flags. First profile partial; history may revise. Premium/Ultimate required."
         table.cell(qualityBadge, 0, 0, badgeText, bgcolor = dashboardBackgroundInput, text_color = qualityColor, text_size = badgeSizeInput, tooltip = badgeTooltip)
-    if showFlowReadoutInput
-        table.cell(qualityBadge, 0, 1, closedPressureText, bgcolor = dashboardBackgroundInput, text_color = closedPressureColor, text_size = badgeSizeInput, tooltip = closedPressureTooltip)
-        table.cell(qualityBadge, 0, 2, closedPressureDetail, bgcolor = dashboardBackgroundInput, text_color = dashboardTextInput, text_size = badgeSizeInput, tooltip = closedPressureTooltip)
-        table.cell(qualityBadge, 0, 3, showPhasesInput ? phaseReadout : "Phase annotations off", bgcolor = dashboardBackgroundInput, text_color = dashboardTextInput, text_size = badgeSizeInput, tooltip = "Possible phases are trailing price/volume hypotheses, not verified accumulation/distribution. Two agreeing closed windows are required. The range freezes at recognition. A breakout describes price response only. No ICT entry filters are changed by this display.")
-        string colourLegend = not candleOverlayEnabled ? "Original layout candles · pressure in readout only" : pressureBody ? "Pressure proxy · custom buy / sell / neutral colours\nOpacity is editable · bias is not qualified pressure" : "LEGACY fill: delta gauge · height is NOT execution price"
-        table.cell(qualityBadge, 0, 4, colourLegend, bgcolor = dashboardBackgroundInput, text_color = dashboardTextInput, text_size = badgeSizeInput, tooltip = closedPressureTooltip)
+    if separateTables and showFlowReadoutInput
+        table.clear(flowReadout, 0, 0, 0, 3)
+        string colourLegend = not candleOverlayEnabled ? "Original layout candles · pressure in readout only" : pressureBody ? "Pressure proxy: buy/sell/neutral\nOpacity ≠ qualification" : "LEGACY fill: delta gauge · height is NOT execution price"
+        array<string> readouts = array.from(closedPressureText, closedPressureDetail, showPhasesInput ? phaseReadout : "Phase annotations off", colourLegend)
+        for row = 0 to 3
+            string detail = row == 2 ? "Tentative phase: two closed windows agree; range then freezes. Break ≠ inventory proof; ICT unchanged." : closedPressureTooltip
+            table.cell(flowReadout, 0, row, readouts.get(row), bgcolor = dashboardBackgroundInput, text_color = row == 0 ? closedPressureColor : dashboardTextInput, text_size = badgeSizeInput, tooltip = detail)
 
-    table.clear(ictPanel, 0, 0, 2, checklistRows - 1)
-    if enableIctInput
-        table.merge_cells(ictPanel, 0, 0, 2, 0)
-        string panelTooltip = "Closed-bar assessment. Before a candidate, the latest pending direction is shown; both directions continue to be monitored. Candidate checks freeze at assessment. Last result is historical and is not an active entry."
-        table.cell(ictPanel, 0, 0, "ICT · " + ictModeInput + " · " + workflowSide + " · " + (automaticTuning ? "AUTO " + presetName : "MANUAL"), bgcolor = dashboardHeaderInput, text_color = color.white, text_size = checklistSizeInput, tooltip = effectiveSettingsText + "\n" + panelTooltip)
-        workflow_row(ictPanel, 1, "ASSESSMENT", workflowState, workflowReason, checklistSizeInput, dashboardBackgroundInput, dashboardTextInput, positiveDeltaColorInput, negativeDeltaColorInput, pocColorInput)
-        workflow_row(ictPanel, 2, "Closed-bar data", workflowDataReason == "" ? "Ready" : "Unavailable", workflowDataReason == "" ? "Native volume · " + (na(workflowBar) ? "waiting" : str.tostring(bar_index - workflowBar) + " bars ago") : workflowDataReason, checklistSizeInput, dashboardBackgroundInput, dashboardTextInput, positiveDeltaColorInput, negativeDeltaColorInput, pocColorInput)
-        array<string> stepNames = array.from("1 · Liquidity sweep", "2 · Structure break", "3 · Displacement/FVG", "4 · Location context", "5 · Volume participation", "6 · Fresh imbalance", "7 · Target room", "8 · Entry assessment")
-        for i = 0 to 7
-            workflow_row(ictPanel, i + 3, stepNames.get(i), stepStates.get(i), stepReasons.get(i), checklistSizeInput, dashboardBackgroundInput, dashboardTextInput, positiveDeltaColorInput, negativeDeltaColorInput, pocColorInput)
+    if enableIctInput and (tableViewInput == "ICT checklist" or (separateTables and showIctPanelInput))
+        table panel = singleTable ? mainDesk : ictPanel
+        table.clear(panel, 0, 0, 1, checklistRows - 1)
+        string panelTooltip = "Closed-bar snapshot. Latest pending side shown; both tracked. Last result = history."
+        desk_row(panel, 0, "ICT · " + ictModeInput, workflowSide, effectiveSettingsText + "\n" + panelTooltip, dashboardTextInput, singleTable ? deskSizeInput : checklistSizeInput)
         string levelText = "Entry " + format_price(workflowEntry) + " / stop " + format_price(workflowStop) + " / target " + format_price(workflowTarget) + " / " + (na(workflowR) ? "—" : str.tostring(workflowR, "#.00") + "R")
-        workflow_row(ictPanel, 11, "Active references", ictExecutionInput == "Limit at FVG" ? "Limit" : "Retest close", levelText, checklistSizeInput, dashboardBackgroundInput, dashboardTextInput, positiveDeltaColorInput, negativeDeltaColorInput, pocColorInput)
-        string lastResult = ict.active ? "Current setup is active; see above" : ict.direction == 0 ? "No candidate assessed yet" : (ict.direction > 0 ? "Long · " : "Short · ") + ict.state + " · " + str.tostring(bar_index - ict.updated) + " bars ago. " + ict.sweepName + ". " + ict.reason
-        workflow_row(ictPanel, 12, "Last result", "History", lastResult, checklistSizeInput, dashboardBackgroundInput, dashboardTextInput, positiveDeltaColorInput, negativeDeltaColorInput, pocColorInput)
-        workflow_row(ictPanel, 13, "Daily open", workflowDailyState, workflowDailyReason, checklistSizeInput, dashboardBackgroundInput, dashboardTextInput, positiveDeltaColorInput, negativeDeltaColorInput, pocColorInput)
+        string lastResult = ict.active ? "Active setup; see above" : ict.direction == 0 ? "No assessed candidate" : (ict.direction > 0 ? "Long · " : "Short · ") + ict.state + " · " + str.tostring(bar_index - ict.updated) + " bars ago. " + ict.sweepName + ". " + ict.reason
+        array<string> rowNames = str.split("ASSESSMENT|Closed-bar data|1 · Liquidity sweep|2 · Structure break|3 · Displacement/FVG|4 · Location context|5 · Volume participation|6 · Fresh imbalance|7 · Target room|8 · Entry assessment|Active references|Last result|Daily open|Profile coverage|Liquidity coverage", "|")
+        array<string> rowStates = array.from(workflowState, workflowDataReason == "" ? "Ready" : "Unavailable")
+        array<string> rowReasons = array.from(workflowReason, workflowDataReason == "" ? "Native volume · " + (na(workflowBar) ? "waiting" : str.tostring(bar_index - workflowBar) + " bars ago") : workflowDataReason)
+        for i = 0 to 7
+            rowStates.push(stepStates.get(i))
+            rowReasons.push(stepReasons.get(i))
+        rowStates.push(ictExecutionInput == "Limit at FVG" ? "Limit" : "Retest close")
+        rowReasons.push(levelText)
+        rowStates.push("History")
+        rowReasons.push(lastResult)
+        rowStates.push(workflowDailyState)
+        rowReasons.push(workflowDailyReason)
         if not compactChecklist
-            workflow_row(ictPanel, 14, "Profile coverage", previousProfileUsable ? "Ready" : "Unavailable", "Prior: " + (previousProfileUsable ? "usable" : previousProfileReason) + ". Current: " + (profileIncomplete ? profileCoverageReason : "observed chart coverage") + ". Session " + profileSessionInput + " " + profileTimezone, checklistSizeInput, dashboardBackgroundInput, dashboardTextInput, positiveDeltaColorInput, negativeDeltaColorInput, pocColorInput)
-            workflow_row(ictPanel, 15, "Liquidity coverage", ictSweepInput, "Prior session: " + configuredLiquidityRange.status + "; Asia: " + (combinedLiquidity and liqAsiaInput ? asiaRange.status : "Off") + "; London: " + (combinedLiquidity and liqLondonInput ? londonRange.status : "Off") + "; NY: " + (combinedLiquidity and liqNewYorkInput ? newYorkRange.status : "Off"), checklistSizeInput, dashboardBackgroundInput, dashboardTextInput, positiveDeltaColorInput, negativeDeltaColorInput, pocColorInput)
+            rowStates.push(previousProfileUsable ? "Ready" : "Unavailable")
+            rowReasons.push("Prior: " + (previousProfileUsable ? "usable" : previousProfileReason) + ". Current: " + (profileIncomplete ? profileCoverageReason : "observed chart coverage") + ". Session " + profileSessionInput + " " + profileTimezone)
+            rowStates.push(ictSweepInput)
+            rowReasons.push("Prior session: " + configuredLiquidityRange.status + "; Asia: " + (combinedLiquidity and liqAsiaInput ? asiaRange.status : "Off") + "; London: " + (combinedLiquidity and liqLondonInput ? londonRange.status : "Off") + "; NY: " + (combinedLiquidity and liqNewYorkInput ? newYorkRange.status : "Off"))
+        for row = 1 to checklistRows - 1
+            string state = rowStates.get(row - 1)
+            color hue = state == "Passed" or state == "Ready" or state == "CONDITIONS MET" ? positiveDeltaColorInput : state == "Failed" or state == "FILTERED" or state == "INVALIDATED" ? negativeDeltaColorInput : pocColorInput
+            desk_row(panel, row, rowNames.get(row - 1), state + " · " + rowReasons.get(row - 1), rowReasons.get(row - 1), hue, singleTable ? deskSizeInput : checklistSizeInput)
 
 // ----------------------------------------------------------------------------
 // Alerts
@@ -2898,7 +3213,7 @@ if barstate.islast
 draw_session_references() =>
     var array<line> sessionReferenceLines = array.new<line>()
     var array<label> sessionReferenceLabels = array.new<label>()
-    var table profileAudit = table.new(position.bottom_left, 2, 8, bgcolor = dashboardBackgroundInput)
+    table profileAudit = panels.get(6)
     if barstate.islast
         while sessionReferenceLines.size() > 0
             line.delete(sessionReferenceLines.pop())
@@ -2911,17 +3226,25 @@ draw_session_references() =>
             float refPrice = referencePrices.get(refIndex)
             if not na(refPrice)
                 sessionReferenceLines.push(line.new(bar_index, refPrice, bar_index + 6, refPrice, color = color.new(chart.fg_color, 30), style = line.style_dotted))
-                sessionReferenceLabels.push(label.new(bar_index + 6, refPrice, referenceNames.get(refIndex) + " " + format_price(refPrice), style = label.style_label_left, color = color.new(chart.bg_color, 15), textcolor = chart.fg_color, size = size.small, tooltip = "Configured session " + profileSessionInput + " · " + profileTimezone + ". Closed 1m data. Context reference, not an entry signal."))
-        table.clear(profileAudit, 0, 0, 1, 7)
-        if showProfileAuditInput
-            array<string> auditNames = array.from("PROFILE ENGINE", "POC / VAH / VAL", "PRIOR POC / VAH / VAL", "CURRENT / PRIOR 1m SAMPLES", "CURRENT / PRIOR VOLUME", "GRID / VA TARGET", "LAST SOURCE MINUTE", "COVERAGE")
+                sessionReferenceLabels.push(info_label(bar_index + 6, refPrice, referenceNames.get(refIndex) + " " + format_price(refPrice), label.style_label_left, color.new(chart.bg_color, 15), chart.fg_color, size.small, "Session " + profileSessionInput + " · " + profileTimezone + ". Closed 1m context; not an entry."))
+        if tableViewInput == "Profile audit" or (separateTables and showProfileAuditInput)
+            table panel = singleTable ? mainDesk : profileAudit
+            table.clear(panel, 0, 0, 1, 7)
+            array<string> auditNames = str.split("PROFILE ENGINE|POC / VAH / VAL|PRIOR POC / VAH / VAL|CURRENT / PRIOR 1m SAMPLES|CURRENT / PRIOR VOLUME|GRID / VA TARGET|LAST SOURCE MINUTE|COVERAGE", "|")
             array<string> auditValues = array.from(sessionEngineInput + " · " + profileResetInput, format_price(sessionPoc) + " / " + format_price(sessionVah) + " / " + format_price(sessionVal), format_price(previousSessionPoc) + " / " + format_price(previousSessionVah) + " / " + format_price(previousSessionVal), fixedProfileEngine ? str.tostring(fixedState.samples) + " / " + str.tostring(fixedState.priorSamples) : "Chart-dependent", str.tostring(sessionProfileVolume, "#.##") + " / " + (fixedProfileEngine ? str.tostring(fixedState.priorVolume, "#.##") : "—"), format_price(sessionProfilePriceStep) + " / " + str.tostring(valueAreaPercentInput) + "%", fixedProfileEngine and not na(fixedState.lastTime) ? str.format_time(fixedState.lastTime, "yyyy-MM-dd HH:mm", profileTimezone) : "—", profileCoverageReason + " · Prior: " + previousProfileReason)
             for auditIndex = 0 to 7
-                table.cell(profileAudit, 0, auditIndex, auditNames.get(auditIndex), text_color = dashboardTextInput, text_size = size.small)
-                table.cell(profileAudit, 1, auditIndex, auditValues.get(auditIndex), text_color = dashboardTextInput, text_size = size.small)
+                desk_row(panel, auditIndex, auditNames.get(auditIndex), auditValues.get(auditIndex), auditValues.get(auditIndex), dashboardTextInput, singleTable ? deskSizeInput : size.small)
     0
 
 draw_session_references()
+
+// One rendering scope shared by every compact table and selected detail view.
+if barstate.islast and deskRows.size() > 0
+    for item in deskRows
+        for column = 0 to 1
+            bool scenarioRow = item.name == "Potential trade" or item.name == "Why · last 3 zones" or item.name == "Confirmation" or item.name == "Invalidation"
+            string cell = wrap_panel_text(compact_text(column == 0 ? item.name : item.value, column == 0 ? 32 : scenarioRow ? 240 : 64), column == 0 ? 16 : 42)
+            table.cell(item.panel, column, item.row, cell, width = deskWidthInput * (column == 0 ? 0.32 : 0.68), bgcolor = item.row == 0 ? dashboardHeaderInput : dashboardBackgroundInput, text_color = item.row == 0 ? color.white : column == 0 ? dashboardTextInput : item.hue, text_size = item.textSize, text_halign = text.align_left, tooltip = item.name + " · " + item.value + "\n" + item.detail)
 
 alertcondition(extremePositiveEvent, "Extreme positive delta", "{{ticker}} {{interval}}: extreme positive volume delta with qualifying relative volume.")
 alertcondition(extremeNegativeEvent, "Extreme negative delta", "{{ticker}} {{interval}}: extreme negative volume delta with qualifying relative volume.")

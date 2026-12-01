@@ -24,8 +24,11 @@ def build_harness(source):
     helpers = source.split("f_fvgEntry(", 1)[1].split("f_stopPrice(", 1)[0]
     helpers = "f_fvgEntry(" + helpers
     start = helpers.index("f_entryPrice(")
-    end = helpers.index("// Fill depth")
+    end = helpers.index("f_fvgTriggerReached(")
     helpers = helpers[:start] + helpers[end:]
+    ema_direction = source.split("f_emaDirection(", 1)[1].split("f_fvgEntry(", 1)[0]
+    sizing = source.split("f_orderQuantity(", 1)[1].split("f_requiredLeverage(", 1)[0]
+    helpers += "f_emaDirection(" + ema_direction + "f_orderQuantity(" + sizing
     capture = source.split("type TradePlan\n", 1)[1].split("f_fvgEntryComment(", 1)[0]
     capture = "type TradePlan\n" + capture
     base = base.replace("f_assert(bool condition, string description) =>", helpers + capture + "\nf_assert(bool condition, string description) =>")
@@ -46,6 +49,17 @@ def build_harness(source):
     check("f_fvgEntry(110, 100, -1, false, 75, 0.1) == 100", "disabled percentage enters bearish near edge")
     check("f_fvgEntry(110, 100, 1, true, 100, 0.1) == 100", "100 percent long is far edge")
     check("f_fvgEntry(110, 100, -1, true, 100, 0.1) == 110", "100 percent short is far edge")
+    check("f_fvgTriggerReached(107.5, 1, 112, 107) and not f_fvgCloseInvalid(110, 98, 1)", "long wick qualifies with a close above the trigger")
+    check("f_fvgTriggerReached(102.5, -1, 103, 98) and not f_fvgCloseInvalid(100, 112, -1)", "short wick qualifies with a close below the trigger")
+    check("f_fvgTriggerReached(107.5, 1, 112, 107.5) and f_fvgTriggerReached(102.5, -1, 102.5, 98)", "exact trigger touch qualifies both directions")
+    check("not f_fvgTriggerReached(107.5, 1, 112, 108) and not f_fvgTriggerReached(102.5, -1, 102, 98)", "shallow retest fails both directions")
+    check("not f_fvgCloseInvalid(98, 98, 1) and not f_fvgCloseInvalid(112, 112, -1)", "exact middle candle boundary is allowed even beyond the gap")
+    check("f_fvgCloseInvalid(97, 98, 1) and f_fvgCloseInvalid(113, 112, -1)", "close through middle candle invalidates both directions")
+    check("f_emaDirection(101, 100) == 1 and f_emaDirection(99, 100) == -1", "strict EMA ordering determines allowed direction")
+    check("f_emaDirection(100, 100) == 0 and f_emaDirection(na, 100) == 0", "equal or unavailable EMA blocks both directions")
+    check("f_orderQuantity(100, 10 * 2, 1, 0, 0) == 5 and f_orderQuantity(100, 20 * 2, 1, 0, 0) == 2", "fixed cash budget adjusts with stop distance and rounds down")
+    check("f_orderQuantity(100, 125, 1, 0, 0) == 0", "budget below one contract cannot trade")
+    check("na(f_orderQuantity(0, 20, 1, 0, 0))", "zero budget disables entries")
     check("f_fvgDepth(110, 100, 1, 107.5) == 25", "actual bullish fill depth")
     check("f_fvgDepth(110, 100, -1, 102.5) == 25", "actual bearish fill depth")
     check("f_fvgDepth(110, 100, 1, 98) == 120", "gap fill beyond zone remains visible")
@@ -79,6 +93,18 @@ def check_wiring(source):
     requirements = [
         'useFvgEntryPercentage = input.bool(true,',
         'active=useFvgEntryPercentage',
+        'enable5mEmaFilter = input.bool(false,',
+        'request.security(syminfo.tickerid, "5", f_5mEmaPayload(), lookahead=barmerge.lookahead_off)',
+        'bool ema5mConfirmed = ema5mClose <= time_close',
+        'ema5mConfirmed ? ema5mFast : priorEma5mFast',
+        'ema5mConfirmed ? ema5mSlow : priorEma5mSlow',
+        'if not na(waitingGap) and bar_index > waitingGap.createdChartBar',
+        'if reached and (not enable5mEmaFilter or ema5mDirection == bias)',
+        'float entry = close',
+        'float riskPerContract = riskDistance * accountValuePerPriceUnit',
+        'float qty = f_orderQuantity(riskPerTrade, riskPerContract, syminfo.mincontract, qtyStep, maxQty)',
+        'strategy.entry(orderId, bias == 1 ? strategy.long : strategy.short, qty=qty,',
+        'process_orders_on_close=false',
         'candidate.createdChartBar, firstTouchBar=candidate.firstTouchBar',
         'f_captureFvgFill(activePlan, strategy.closedtrades.entry_price(i)',
         'f_captureFvgFill(activePlan, strategy.position_avg_price',
@@ -95,8 +121,11 @@ def check_wiring(source):
     cleanup = source.index("activePlan := na", capture)
     new_plan = source.index("activePlan := TradePlan.new(")
     assert capture < record < cleanup < new_plan
+    invalidation = source.index("bool invalidated = f_fvgCloseInvalid(close, waitingGap.middleBoundary")
+    retest = source.index("bool reached = f_fvgTriggerReached(trigger, bias, high, low)")
+    assert invalidation < retest < new_plan
     assert source.count("\nplot(") <= 64
-    return len(requirements) + 2
+    return len(requirements) + 3
 
 
 if __name__ == "__main__":

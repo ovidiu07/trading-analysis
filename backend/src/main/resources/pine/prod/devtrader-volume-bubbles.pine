@@ -1,0 +1,1211 @@
+// This script is licensed under Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International.
+// https://creativecommons.org/licenses/by-nc-sa/4.0/
+// © QuantAlgo — original Volume Bubbles concept, controls and color presets.
+// DevTrader V1: rewritten data, event, state, context and visualization engines.
+//@version=6
+indicator("DevTrader · Volume & Delta Intelligence [Standard]", overlay = false, max_bars_back = 5000, max_boxes_count = 150, max_labels_count = 150, max_lines_count = 150, dynamic_requests = true)
+
+const string G = "General — confirmed signals enforced"
+const string D = "Data — estimated delta"
+const string V = "Volume — prior-bar baselines"
+const string S = "Session / CVD"
+const string P = "Price Action"
+const string L = "Liquidity / Location"
+const string C = "Confirmation"
+const string Z = "POIs"
+const string Q = "Scoring — evidence, not probability"
+const string X = "Visuals"
+const string B = "Legacy Clusters"
+string analysisMode = input.string("Contextual Intelligence", "Analysis Mode", options = ["Contextual Intelligence", "Legacy Clusters"], group = G)
+string direction = input.string("Both", "Direction Filter", options = ["Both", "Bullish", "Bearish"], group = G)
+string missingMode = input.string("Strict", "Missing-delta Handling", options = ["Strict", "Volume-Only Fallback"], tooltip = "Fallback permits non-directional volume events only. Never invents absorption, initiative or divergence.", group = D)
+bool customLtf = input.bool(false, "Use Custom Lower Timeframe", group = D)
+string customTF = input.timeframe("1", "Custom Timeframe", group = D)
+string preferred1m = input.timeframe("1S", "1m Preferred LTF", group = D)
+float volumeTolerance = input.float(5, "Max LTF / Chart Volume Difference %", minval = 0, maxval = 50, step = 0.5, group = D)
+int baselineLen = input.int(20, "Rolling Baseline Length", minval = 2, maxval = 2000, group = V)
+float rvHigh = input.float(1.5, "High RVOL", minval = 0.01, step = 0.1, group = V)
+float rvVery = input.float(2.5, "Very High RVOL", minval = 0.01, step = 0.1, group = V)
+float rvExtreme = input.float(4.0, "Extreme RVOL", minval = 0.01, step = 0.1, group = V)
+float rvEvent = input.float(1.5, "Minimum Event RVOL", minval = 0.01, step = 0.1, group = V)
+bool slotMode = input.bool(false, "Same Session Clock Slot RVOL", group = V)
+int slotSessions = input.int(10, "Previous Eligible Sessions", minval = 3, maxval = 10, group = V)
+int slotMin = input.int(3, "Minimum Slot Samples", minval = 1, maxval = 10, group = V)
+bool slotFallback = input.bool(true, "Slot Unavailable: Rolling Fallback", group = V)
+float deltaMin = input.float(30, "Minimum Absolute Delta %", minval = 0.1, maxval = 100, group = D)
+float deltaStrong = input.float(50, "Strong Delta %", minval = 0.1, maxval = 100, group = D)
+float deltaExtreme = input.float(70, "Extreme Delta %", minval = 0.1, maxval = 100, group = D)
+int atrLen = input.int(14, "ATR Length", minval = 1, maxval = 1000, group = P)
+float absBody = input.float(0.35, "Absorption Max Body Efficiency", minval = 0, maxval = 1, step = 0.05, group = P)
+float absWick = input.float(0.30, "Absorption Min Wick Fraction", minval = 0, maxval = 1, step = 0.05, group = P)
+string absJoin = input.string("OR", "Absorption Body / Wick Combination", options = ["OR", "AND"], group = P)
+float absBullClose = input.float(0.55, "Bull Absorption Min Close Location", minval = 0, maxval = 1, step = 0.05, group = P)
+float absBearClose = input.float(0.45, "Bear Absorption Max Close Location", minval = 0, maxval = 1, step = 0.05, group = P)
+float initBody = input.float(0.55, "Initiative Min Body Efficiency", minval = 0, maxval = 1, step = 0.05, group = P)
+float initBullClose = input.float(0.75, "Initiative Bull Min Close Location", minval = 0, maxval = 1, step = 0.05, group = P)
+float initBearClose = input.float(0.25, "Initiative Bear Max Close Location", minval = 0, maxval = 1, step = 0.05, group = P)
+float initRange = input.float(0.75, "Initiative Min Range / ATR", minval = 0, step = 0.05, group = P)
+bool requireBreak = input.bool(false, "Initiative Requires Known Level Break", group = P)
+bool exhaustionOn = input.bool(true, "Detect Failed Auctions", group = P)
+bool requireLocation = input.bool(true, "Require Location For Absorption", group = L)
+bool usePD = input.bool(true, "Previous-day High / Low", group = L)
+bool useSession = input.bool(true, "Prior Current-session High / Low", group = L)
+bool useEqual = input.bool(true, "Confirmed EQH / EQL", group = L)
+bool useVWAP = input.bool(false, "Prior Chart-session VWAP Proximity", tooltip = "Location context only; never a liquidity sweep.", group = L)
+bool useStructure = input.bool(false, "Confirmed Swing / Close-break Context", group = L)
+int pivotLeft = input.int(3, "Liquidity Pivot Left", minval = 1, maxval = 100, group = L)
+int pivotRight = input.int(3, "Liquidity Pivot Right", minval = 1, maxval = 100, group = L)
+int equalMinSep = input.int(3, "Equal Level Min Separation", minval = 1, maxval = 1000, group = L)
+int equalMaxSep = input.int(100, "Equal Level Max Separation", minval = 1, maxval = 2000, group = L)
+float equalTicks = input.float(2, "Equal Level Tolerance Ticks", minval = 0, group = L)
+float equalAtr = input.float(0.05, "Equal Level Tolerance ATR", minval = 0, step = 0.01, group = L)
+float proximityTicks = input.float(2, "Proximity Minimum Ticks", minval = 0, group = L)
+float proximityAtr = input.float(0.10, "Proximity ATR Factor", minval = 0, step = 0.01, group = L)
+float sweepTicks = input.float(1, "Sweep Penetration Minimum Ticks", minval = 0, group = L)
+float reclaimTicks = input.float(0, "Sweep Reclaim Buffer Ticks", minval = 0, group = L)
+bool manualSupportOn = input.bool(false, "Use Manual Support", group = L)
+float manualSupport = input.price(0, "Manual Support", group = L)
+bool manualResistanceOn = input.bool(false, "Use Manual Resistance", group = L)
+float manualResistance = input.price(0, "Manual Resistance", group = L)
+bool useFVG = input.bool(false, "Confirmed FVG Context", group = L)
+string fvgUnits = input.string("Ticks", "FVG Size Units", options = ["Ticks", "Percent"], group = L)
+float fvgMin = input.float(2, "Minimum FVG Size", minval = 0, step = 0.01, group = L)
+int fvgAge = input.int(100, "FVG Max Age Bars", minval = 1, maxval = 2000, group = L)
+string sessionPreset = input.string("New York", "Session Preset", options = ["Custom", "London", "New York", "Asia"], group = S)
+string customSession = input.session("0930-1600", "Custom Session", group = S)
+string londonSession = input.session("0800-1600", "London Session", group = S)
+string nySession = input.session("0930-1600", "New York Session", group = S)
+string asiaSession = input.session("0900-1800", "Asia Session", group = S)
+string sessionDays = input.string("23456", "Session Days (1=Sun, 7=Sat)", group = S)
+string customZone = input.string("America/New_York", "Custom IANA Timezone", group = S)
+string londonZone = input.string("Europe/London", "London IANA Timezone", group = S)
+string nyZone = input.string("America/New_York", "New York IANA Timezone", group = S)
+string asiaZone = input.string("Asia/Tokyo", "Asia IANA Timezone", group = S)
+bool calculateCvd = input.bool(true, "Calculate Session CVD", group = S)
+bool showDivergence = input.bool(false, "CVD Divergence Supporting Context", group = S)
+int divLeft = input.int(3, "Divergence Pivot Left", minval = 1, maxval = 100, group = S)
+int divRight = input.int(3, "Divergence Pivot Right", minval = 1, maxval = 100, group = S)
+int divMax = input.int(100, "Divergence Max Pivot Distance", minval = 2, maxval = 2000, group = S)
+float divMin = input.float(1, "Minimum CVD Difference (volume units)", minval = 0, group = S)
+int absWindow = input.int(3, "Absorption Follow-through Candles", minval = 1, maxval = 20, group = C)
+float confirmTicks = input.float(1, "Close Confirmation Buffer Ticks", minval = 0, group = C)
+float invalidTicks = input.float(0, "Candidate Invalidation Buffer Ticks", minval = 0, group = C)
+string initMode = input.string("Require Acceptance Follow-through", "Initiative Confirmation", options = ["Require Acceptance Follow-through", "Immediate Closed-Bar"], group = C)
+int acceptanceBars = input.int(1, "Acceptance Consecutive Hold Bars", minval = 1, maxval = 3, group = C)
+int exhaustionWindow = input.int(2, "Exhaustion Failure Window", minval = 1, maxval = 10, group = C)
+bool showZones = input.bool(true, "Show POI Zones", group = Z)
+int maxZones = input.int(6, "Maximum Active Zones", minval = 1, maxval = 30, group = Z)
+int maxHistory = input.int(30, "Maximum Historical Zones", minval = 0, maxval = 80, group = Z)
+string proxyMode = input.string("Tested wick band", "Standard Zone Placement", options = ["Tested wick band", "Candle body edge", "Full event range"], group = Z)
+float bodyFraction = input.float(0.25, "Body Edge Fraction", minval = 0.01, maxval = 1, step = 0.05, group = Z)
+float maxWidthAtr = input.float(0.4, "Zone Maximum Width ATR", minval = 0.01, step = 0.05, group = Z)
+float minWidthTicks = input.float(2, "Zone Minimum Width Ticks", minval = 1, group = Z)
+int zoneExpiry = input.int(300, "Zone Expiry Bars", minval = 1, maxval = 5000, group = Z)
+string breakMode = input.string("Consecutive closes", "Break Rule", options = ["Consecutive closes", "One close beyond", "Wick beyond", "X ATR beyond"], group = Z)
+int breakCloses = input.int(2, "Required Consecutive Closes", minval = 1, maxval = 10, group = Z)
+float breakTicks = input.float(1, "Break Buffer Ticks", minval = 0, group = Z)
+float breakAtr = input.float(0.5, "Break ATR Buffer", minval = 0, step = 0.05, group = Z)
+int retestDelay = input.int(1, "Minimum Retest Delay After Confirmation", minval = 1, maxval = 100, group = Z)
+int retestExitBars = input.int(1, "Exit Bars Before New Retest Visit", minval = 1, maxval = 20, group = Z)
+float retestPenetration = input.float(0, "Minimum Retest Penetration Ticks", minval = 0, group = Z)
+bool retestRejection = input.bool(true, "Annotate Retest Rejection", group = Z)
+int rejectionWindow = input.int(2, "Retest Rejection Window", minval = 1, maxval = 10, group = Z)
+bool keepBroken = input.bool(true, "Retain Faded Broken Zones", group = Z)
+bool keepExpired = input.bool(false, "Retain Faded Expired Zones", group = Z)
+float dedupTicks = input.float(2, "Same-side Deduplication Distance Ticks", minval = 0, group = Z)
+bool exhaustionZones = input.bool(false, "Create Exhaustion Rejection POIs", group = Z)
+bool scoring = input.bool(true, "Calculate Evidence Score", group = Q)
+float capVolume = input.float(20, "Volume Component Cap", minval = 0, maxval = 100, group = Q)
+float capDelta = input.float(20, "Delta Component Cap", minval = 0, maxval = 100, group = Q)
+float capPrice = input.float(20, "Price Response Component Cap", minval = 0, maxval = 100, group = Q)
+float capLocation = input.float(25, "Liquidity Component Cap", minval = 0, maxval = 100, group = Q)
+float capFollow = input.float(15, "Follow-through Component Cap", minval = 0, maxval = 100, group = Q)
+float scoreThreshold = input.float(70, "High Score / Label Threshold", minval = 0, maxval = 100, group = Q)
+bool highestOnly = input.bool(false, "Only Show High-score Events / Zones", group = Q)
+string paneMode = input.string("Delta Histogram", "Pane Mode", options = ["Delta Histogram", "Session CVD", "Normalized Delta %", "Hidden"], group = X)
+bool percentLines = input.bool(true, "Show Delta % Thresholds", group = X)
+bool showSmall = input.bool(false, "Context: Small / High Markers", group = X)
+bool showMedium = input.bool(false, "Context: Medium / Very High Markers", group = X)
+bool showBig = input.bool(true, "Context: Big / Extreme Markers", group = X)
+bool showNeutral = input.bool(false, "Neutral High-volume Markers", group = X)
+bool eventLabels = input.bool(true, "Event Abbreviations", group = X)
+bool scoreLabels = input.bool(false, "High-score Number Labels", group = X)
+int maxEvents = input.int(30, "Maximum Visible Event Markers", minval = 1, maxval = 60, group = X)
+string markerShape = input.string("Circle", "Marker Shape", options = ["Circle", "Diamond", "Triangle"], group = X)
+string markerSize = input.string("Tiny", "Marker Size", options = ["Tiny", "Small", "Normal"], group = X)
+int markerOpacity = input.int(20, "Marker Transparency", minval = 0, maxval = 100, group = X)
+float markerTicks = input.float(2, "Marker Offset Ticks", minval = 0, group = X)
+float markerAtr = input.float(0.10, "Marker Offset ATR", minval = 0, step = 0.01, group = X)
+color supportColor = input.color(#089981, "Support / Bullish Color", group = X)
+color resistanceColor = input.color(#f23645, "Resistance / Bearish Color", group = X)
+color neutralColor = input.color(#dba73d, "Neutral Color", group = X)
+int zoneOpacity = input.int(90, "Confirmed Zone Transparency", minval = 0, maxval = 100, group = X)
+bool dashboard = input.bool(true, "Dashboard", group = X)
+string dashboardPosition = input.string("Top Right", "Dashboard Position", options = ["Top Right", "Top Left", "Bottom Right", "Bottom Left"], group = X)
+string dashboardSize = input.string("Tiny", "Dashboard Font Size", options = ["Tiny", "Small", "Normal"], group = X)
+int dashboardOpacity = input.int(20, "Dashboard Transparency", minval = 0, maxval = 100, group = X)
+bool dynamicAlerts = input.bool(false, "Dynamic Transition Alerts (IDs + provenance)", group = X)
+bool dataAlerts = input.bool(false, "Unavailable Data Transition Alerts", group = X)
+string detectMethod = input.string("Volume OR Delta", "Detection Method", options = ["Volume Only", "Delta Only", "Volume + Delta", "Volume OR Delta"], group = B)
+string classifyMode = input.string("Both", "Buy/Sell Classification", options = ["Candle Direction", "Delta Direction", "Both"], group = B)
+float smallPct = input.float(75, "Small Cluster Percentile", minval = 0.1, maxval = 100, step = 1, group = B)
+float mediumPct = input.float(90, "Medium Cluster Percentile", minval = 0.1, maxval = 100, step = 1, group = B)
+float bigPct = input.float(97, "Big Cluster Percentile", minval = 0.1, maxval = 100, step = 1, group = B)
+int shortLen = input.int(20, "Short Window", minval = 2, maxval = 2000, group = B)
+int midLen = input.int(50, "Medium Window", minval = 3, maxval = 2000, group = B)
+int longLen = input.int(100, "Long Window", minval = 4, maxval = 2000, group = B)
+string consensusMode = input.string("Majority (2 of 3)", "Consensus Mode", options = ["Any Window", "Majority (2 of 3)", "All Windows (strictest)"], group = B)
+bool legacySmall = input.bool(true, "Show Small Clusters", group = B)
+bool legacyMedium = input.bool(true, "Show Medium Clusters", group = B)
+bool legacyBig = input.bool(true, "Show Big Clusters", group = B)
+string colorPreset = input.string("Custom", "Color Preset", options = ["Classic", "Aqua", "Cosmic", "Cyber", "Neon", "Custom"], group = B)
+color buyColorInput = input.color(color.new(#00ffaa, 40), "Buy Color", group = B)
+color sellColorInput = input.color(color.new(#ff0000, 20), "Sell Color", group = B)
+color mixColorInput = input.color(color.new(#ffd600, 30), "Mixed Color", group = B)
+bool legacyLabels = input.bool(true, "Show Numbers in Bubbles", group = B)
+string labelContent = input.string("Volume", "Bubble Text", options = ["Volume", "Delta", "Ratio", "Vol + Delta", "Vol + Ratio"], group = B)
+// Standard edition: no footprint dependency.
+
+// Scalar helpers are executed from this source by qa-volume-delta-intelligence.py.
+f_rvol(float value, float baseline, bool valid) =>
+    valid and not na(value) and value > 0 and not na(baseline) and baseline > 0 ? value / baseline : na
+
+f_tier(float rv, float hi, float very, float extreme) =>
+    na(rv) ? -1 : rv >= extreme ? 3 : rv >= very ? 2 : rv >= hi ? 1 : 0
+
+f_detect(bool volHit, bool deltaHit, string mode) =>
+    mode == "Volume Only" ? volHit : mode == "Delta Only" ? deltaHit : mode == "Volume + Delta" ? volHit and deltaHit : volHit or deltaHit
+
+f_consensus(bool a, bool b, bool c, string mode) =>
+    int hits = (a ? 1 : 0) + (b ? 1 : 0) + (c ? 1 : 0)
+    hits >= (mode == "Any Window" ? 1 : mode == "Majority (2 of 3)" ? 2 : 3)
+
+f_absorption(int side, float rv, float dp, bool valid, float efficiency, float wick, float loc, bool nearby, bool needLocation, float minRv, float minDelta, float maxBody, float minWick, float closeLimit, bool both) =>
+    bool shape = both ? efficiency <= maxBody and wick >= minWick : efficiency <= maxBody or wick >= minWick
+    valid and not na(rv) and not na(dp) and rv >= minRv and dp * side <= -minDelta and shape and (side == 1 ? loc >= closeLimit : loc <= closeLimit) and (not needLocation or nearby)
+
+f_initiative(int side, float rv, float dp, bool valid, float efficiency, float loc, float rangeAtr, bool aligned, bool broke, bool needBreak, float minRv, float minDelta, float minBody, float closeLimit, float minRange) =>
+    valid and not na(rv) and not na(dp) and rv >= minRv and dp * side >= minDelta and aligned and efficiency >= minBody and (side == 1 ? loc >= closeLimit : loc <= closeLimit) and rangeAtr >= minRange and (not needBreak or broke)
+
+f_sweep(int side, float extreme, float closed, float level, float penetration, float reclaim) =>
+    not na(level) and (side == 1 ? extreme < level and extreme <= level - penetration and closed > level + reclaim : extreme > level and extreme >= level + penetration and closed < level - reclaim)
+
+// State: 1 candidate, 2 confirmed, 3 failed, 4 expired. Invalidation wins.
+f_candidate_state(bool invalid, bool confirms, int age, int window) =>
+    invalid ? 3 : age > window ? 4 : age > 0 and confirms ? 2 : 1
+
+f_break(int side, float top, float bottom, float closed, float hi, float lo, float buffer, string mode, int previous, int required) =>
+    bool beyond = side == 1 ? (mode == "Wick beyond" ? lo : closed) < bottom - buffer : (mode == "Wick beyond" ? hi : closed) > top + buffer
+    int count = beyond ? previous + 1 : 0
+    bool broken = beyond and (mode != "Consecutive closes" or count >= required)
+    [count, broken]
+
+f_visit(bool contact, bool qualified, bool armed, int outside, int required) =>
+    bool visit = contact and qualified and armed
+    int exits = contact ? 0 : outside + 1
+    bool ready = contact ? armed and not visit : armed or exits >= required
+    [visit, ready, exits]
+
+f_slot_baseline(array<float> values, int ring, int slot, int sessions, int minimum) =>
+    float total = 0
+    int samples = 0
+    for j = 0 to sessions
+        if j != ring
+            float sample = array.get(values, j * 1440 + slot)
+            if not na(sample)
+                total += sample
+                samples += 1
+    float baseline = samples >= minimum and total > 0 ? total / samples : na
+    [baseline, samples]
+
+f_slot_store(array<float> values, array<int> seen, int ring, int slot, float value) =>
+    int count = array.get(seen, slot)
+    array.set(seen, slot, count + 1)
+    array.set(values, ring * 1440 + slot, count == 0 and not na(value) and value >= 0 ? value : na)
+    0
+
+f_cvd_step(float total, bool coherent, string priorSource, float value, bool valid, string source) =>
+    float next = valid ? total + value : total
+    bool continuous = coherent and valid and (priorSource == "NONE" or priorSource == source)
+    string nextSource = valid ? source : priorSource
+    [next, continuous, nextSource]
+
+f_overlap(int sideA, float topA, float bottomA, int sideB, float topB, float bottomB, float distance) =>
+    sideA == sideB and topA + distance >= bottomB and bottomA - distance <= topB
+
+f_prefer_zone(int newState, float newScore, int newOrigin, int oldState, float oldScore, int oldOrigin) =>
+    newState >= 2 and (oldState == 1 or newScore > oldScore or newScore == oldScore and newOrigin >= oldOrigin)
+
+f_divergence(int side, float price, float previousPrice, float cvd, float previousCvd, int anchor, int previousAnchor, int distance, int maxDistance, float minDifference) =>
+    not na(price) and not na(previousPrice) and not na(cvd) and not na(previousCvd) and anchor == previousAnchor and distance > 0 and distance <= maxDistance and (side == 1 ? price < previousPrice and cvd > previousCvd and cvd - previousCvd >= minDifference : price > previousPrice and cvd < previousCvd and previousCvd - cvd >= minDifference)
+
+f_row_qualifies(int side, bool initiative, float mid, float lo, float hi, float level, float proximity, float fraction, float rowVol, float pocVol, float minimum) =>
+    bool location = initiative ? not na(level) and math.abs(mid - level) <= proximity : side == 1 ? mid <= lo + (hi - lo) * fraction : mid >= hi - (hi - lo) * fraction
+    location and not na(pocVol) and pocVol > 0 and rowVol >= pocVol * minimum
+
+f_fmt(float x) =>
+    na(x) ? "n/a" : str.tostring(x, "#.##")
+
+f_size(string s) =>
+    s == "Tiny" ? size.tiny : s == "Small" ? size.small : size.normal
+
+f_name(int code) =>
+    code == 1 ? "ABS_BULL" : code == -1 ? "ABS_BEAR" : code == 2 ? "INIT_BUY" : code == -2 ? "INIT_SELL" : code == 3 ? "EXHAUST_BULL" : code == -3 ? "EXHAUST_BEAR" : "BALANCED"
+
+f_abbr(int code) =>
+    code == 1 ? "AB+" : code == -1 ? "AB-" : code == 2 ? "IB" : code == -2 ? "IS" : math.abs(code) == 3 ? "EX" : "HV"
+
+f_state(int state) =>
+    state == 1 ? "CANDIDATE" : state == 2 ? "CONFIRMED" : state == 3 ? "FAILED" : "EXPIRED"
+
+f_session_bounds(string hours, string tz) =>
+    int startMinutes = int(str.tonumber(str.substring(hours, 0, 2))) * 60 + int(str.tonumber(str.substring(hours, 2, 4)))
+    int endMinutes = int(str.tonumber(str.substring(hours, 5, 7))) * 60 + int(str.tonumber(str.substring(hours, 7, 9)))
+    int clock = hour(time, tz) * 60 + minute(time, tz)
+    int shift = clock < startMinutes ? 1 : 0
+    int anchor = timestamp(tz, year(time, tz), month(time, tz), dayofmonth(time, tz) - shift, int(startMinutes / 60), startMinutes % 60)
+    int ending = timestamp(tz, year(time, tz), month(time, tz), dayofmonth(time, tz) - shift + (endMinutes <= startMinutes ? 1 : 0), int(endMinutes / 60), endMinutes % 60)
+    [anchor, ending, (clock - startMinutes + 1440) % 1440]
+
+// Intrabar price-direction estimate: candle sign, then close change, then last known sign.
+// An unclassifiable initial doji is excluded, not assigned artificial buying volume.
+f_intrabar() =>
+    var int sign = 0
+    sign := close > open ? 1 : close < open ? -1 : close > close[1] ? 1 : close < close[1] ? -1 : sign
+    bool valid = not na(volume) and volume >= 0 and (sign != 0 or volume == 0)
+    [valid ? volume * sign : na, valid ? volume : na, valid ? 1 : 0]
+
+// Frozen source metrics are retained by events and zones; no late recalculation of origin evidence.
+type BarData
+    int index
+    int stamp
+    float o
+    float h
+    float l
+    float c
+    float vol
+    float atr
+    float baseline
+    string baselineSource
+    float rvol
+    int tier
+    int legacyTier
+    bool baselineValid
+    float buyVolume
+    float sellVolume
+    float delta
+    float absDelta
+    float deltaPct
+    bool deltaValid
+    string deltaSource
+    float coverage
+    float efficiency
+    float rangeAtr
+    float closeLocation
+    float upperWick
+    float lowerWick
+
+type Location
+    float price = na
+    string name = "NONE"
+    int knownBar = na
+    float distanceTicks = na
+    bool sweep = false
+    bool near = false
+    int tests = 0
+
+type RowBand
+    float top = na
+    float bottom = na
+    string source = "CANDLE PROXY"
+    float poc = na
+    float strongestTop = na
+    float strongestBottom = na
+    float vah = na
+    float val = na
+    float buy = na
+    float sell = na
+    float delta = na
+    string imbalance = "NONE"
+    int stacks = 0
+    bool qualified = false
+    string note = ""
+
+type Event
+    int id
+    int code
+    int state
+    BarData bar
+    Location location
+    RowBand band
+    int knownBar
+    int knownTime
+    int confirmedBar = na
+    int confirmedTime = na
+    float volumeScore = 0
+    float deltaScore = 0
+    float priceScore = 0
+    float locationScore = 0
+    float followScore = 0
+    float score = 0
+    int holds = 0
+    bool hasBreak = false
+    float breakLevel = na
+    label marker = na
+
+type Zone
+    int id
+    string kind
+    Event event
+    int side
+    float top
+    float bottom
+    int anchorBar
+    int createdBar
+    int knownTime
+    string sourceEdition = "Standard"
+    int expiryBar = na
+    string invalidReason = ""
+    int confirmedBar = na
+    int state = 1
+    int lastRetestBar = na
+    int retests = 0
+    int closeCount = 0
+    int outside = 0
+    bool armed = true
+    bool rejectionPending = false
+    box drawing = na
+
+type Gap
+    int side
+    float top
+    float bottom
+    int born
+
+type TestedLevel
+    string name
+    float price
+    int count = 0
+    bool inside = false
+
+// Edition adapter inputs above, adapter data below. No cross-script imports.
+if barstate.isfirst
+    if not (smallPct < mediumPct and mediumPct < bigPct)
+        runtime.error("Percentiles must satisfy 0 < Small < Medium < Big <= 100.")
+    if not (shortLen < midLen and midLen < longLen)
+        runtime.error("Lookbacks must satisfy Short < Medium < Long.")
+    if not (rvHigh < rvVery and rvVery < rvExtreme)
+        runtime.error("RVOL thresholds must satisfy High < Very High < Extreme.")
+    if not (deltaMin <= deltaStrong and deltaStrong <= deltaExtreme)
+        runtime.error("Delta thresholds must satisfy Minimum <= Strong <= Extreme.")
+    if equalMinSep > equalMaxSep or slotMin > slotSessions
+        runtime.error("Min separation / slot samples must not exceed the corresponding maximum.")
+    if capVolume + capDelta + capPrice + capLocation + capFollow > 100
+        runtime.error("Score component caps must sum to at most 100.")
+    if highestOnly and not scoring
+        runtime.error("High-score-only display requires Calculate Evidence Score.")
+
+bool contextual = analysisMode == "Contextual Intelligence"
+bool supported = timeframe.isintraday and not timeframe.isticks and chart.is_standard
+float tfSeconds = timeframe.isticks ? na : timeframe.in_seconds()
+string autoTF = tfSeconds <= 60 ? (tfSeconds == 60 ? preferred1m : "1S") : tfSeconds <= 3600 ? "1" : "5"
+string lowerTF = customLtf ? customTF : autoTF
+bool ltfCompatible = supported and not na(tfSeconds) and not str.contains(lowerTF, "T") and timeframe.in_seconds(lowerTF) < tfSeconds
+float ltfDelta = na
+float ltfTotal = na
+float deltaCoverage = na
+bool ltfAvailable = false
+bool ltfValid = false
+if ltfCompatible
+    [deltaParts, volumeParts, validParts] = request.security_lower_tf(syminfo.tickerid, lowerTF, f_intrabar(), ignore_invalid_timeframe = true)
+    int intrabars = array.size(deltaParts)
+    bool completeParts = intrabars > 0 and array.sum(validParts) == intrabars
+    ltfTotal := completeParts ? array.sum(volumeParts) : na
+    ltfDelta := completeParts ? array.sum(deltaParts) : na
+    ltfAvailable := not na(ltfTotal) and ltfTotal > 0 and not na(ltfDelta)
+    deltaCoverage := ltfAvailable and not na(volume) and volume > 0 ? ltfTotal / volume : na
+    ltfValid := ltfAvailable and not na(deltaCoverage) and math.abs(deltaCoverage - 1) <= volumeTolerance / 100 and math.abs(ltfDelta) <= ltfTotal
+float delta = ltfDelta
+float comparableVolume = ltfTotal
+bool deltaAvailable = ltfAvailable
+bool deltaValid = ltfValid
+string deltaSource = ltfAvailable ? "LTF_ESTIMATE" : "NONE"
+float buyVolume = ltfAvailable ? (ltfTotal + ltfDelta) / 2 : na
+float sellVolume = ltfAvailable ? (ltfTotal - ltfDelta) / 2 : na
+string engine = "Standard: LTF price estimate"
+string engineWarning = ""
+// Standard edition: no footprint dependency.
+float deltaPct = deltaAvailable and comparableVolume > 0 ? 100 * delta / comparableVolume : na
+float absDelta = deltaValid ? math.abs(delta) : na
+string deltaQuality = not supported ? "Unsupported: use standard intraday candles" : not deltaAvailable ? "Unavailable" : not deltaValid ? "Degraded: inconsistent / partial volume" : "Comparable estimated volume"
+// Standard edition: no footprint dependency.
+float atr = ta.atr(atrLen)
+float span = high - low
+bool priceValid = supported and span > 0 and not na(volume) and volume > 0 and not na(atr) and atr > 0
+float efficiency = span > 0 ? math.abs(close - open) / span : na
+float closeLocation = span > 0 ? (close - low) / span : na
+float upperWick = span > 0 ? (high - math.max(open, close)) / span : na
+float lowerWick = span > 0 ? (math.min(open, close) - low) / span : na
+float rangeAtr = not na(atr) and atr > 0 ? span / atr : na
+float proximity = math.max(proximityTicks * syminfo.mintick, proximityAtr * atr)
+float rolling = ta.sma(volume[1], baselineLen)
+bool rollingReady = math.sum(not na(volume[1]) and volume[1] >= 0 ? 1 : 0, baselineLen) == baselineLen and rolling > 0
+string selectedSession = sessionPreset == "London" ? londonSession : sessionPreset == "New York" ? nySession : sessionPreset == "Asia" ? asiaSession : customSession
+string selectedZone = sessionPreset == "London" ? londonZone : sessionPreset == "New York" ? nyZone : sessionPreset == "Asia" ? asiaZone : customZone
+[sessionAnchor, sessionEnd, sessionSlot] = f_session_bounds(selectedSession, selectedZone)
+bool inSession = supported and not na(time(timeframe.period, selectedSession + ":" + sessionDays, selectedZone)) and time >= sessionAnchor and time_close <= sessionEnd
+var int activeSession = na
+bool newSession = inSession and (na(activeSession) or sessionAnchor != activeSession)
+var float sessionHigh = na
+var float sessionLow = na
+var int sessionHighBar = na
+var int sessionLowBar = na
+var float sessionCvd = 0
+var bool cvdCoherent = false
+var string cvdSource = "NONE"
+// Slots are local wall-clock minutes. Repeated DST slots are discarded, not counted twice.
+// Ring contains at most 10 PREVIOUS observed sessions and one current session row.
+var array<float> slotValues = array.new<float>(slotMode ? (slotSessions + 1) * 1440 : 0, na)
+var array<int> slotSeen = array.new<int>(slotMode ? 1440 : 0, 0)
+var int slotRing = -1
+bool slotCompatible = inSession and tfSeconds >= 60 and tfSeconds <= 3600 and tfSeconds % 60 == 0 and sessionSlot % int(tfSeconds / 60) == 0 and time_close - time == int(tfSeconds * 1000)
+if barstate.isconfirmed and newSession
+    activeSession := sessionAnchor
+    sessionHigh := na
+    sessionLow := na
+    sessionHighBar := na
+    sessionLowBar := na
+    sessionCvd := 0
+    cvdCoherent := time == sessionAnchor
+    cvdSource := "NONE"
+    if slotMode
+        slotRing := (slotRing + 1) % (slotSessions + 1)
+        for j = 0 to 1439
+            array.set(slotValues, slotRing * 1440 + j, na)
+            array.set(slotSeen, j, 0)
+float slotBaseline = na
+int slotCount = 0
+if barstate.isconfirmed and slotMode and slotCompatible and slotRing >= 0
+    [value, count] = f_slot_baseline(slotValues, slotRing, sessionSlot, slotSessions, slotMin)
+    slotBaseline := value
+    slotCount := count
+bool slotReady = slotMode and slotCompatible and not na(slotBaseline)
+float baseline = slotMode ? (slotReady ? slotBaseline : slotFallback and rollingReady ? rolling : na) : rollingReady ? rolling : na
+bool baselineValid = not na(baseline) and baseline > 0
+float rvol = f_rvol(volume, baseline, baselineValid)
+int rvolTier = f_tier(rvol, rvHigh, rvVery, rvExtreme)
+string baselineStatus = not slotMode ? "Rolling prior bars" : slotReady ? "Prior session clock slot" : slotFallback ? "RVOL fallback: rolling prior bars" : "RVOL unavailable"
+
+// All percentile calls execute on every bar; each reference distribution excludes this bar.
+f_hits(float prior, float current, float percentile) =>
+    float a = ta.percentile_linear_interpolation(prior, shortLen, percentile)
+    float b = ta.percentile_linear_interpolation(prior, midLen, percentile)
+    float c = ta.percentile_linear_interpolation(prior, longLen, percentile)
+    bool readyA = math.sum(not na(prior) ? 1 : 0, shortLen) == shortLen
+    bool readyB = math.sum(not na(prior) ? 1 : 0, midLen) == midLen
+    bool readyC = math.sum(not na(prior) ? 1 : 0, longLen) == longLen
+    (readyA and not na(current) and current > 0 and current >= a ? 1 : 0) + (readyB and not na(current) and current > 0 and current >= b ? 1 : 0) + (readyC and not na(current) and current > 0 and current >= c ? 1 : 0)
+
+int vs = f_hits(volume[1], volume, smallPct)
+int vm = f_hits(volume[1], volume, mediumPct)
+int vb = f_hits(volume[1], volume, bigPct)
+int ds = f_hits(absDelta[1], absDelta, smallPct)
+int dm = f_hits(absDelta[1], absDelta, mediumPct)
+int db = f_hits(absDelta[1], absDelta, bigPct)
+int requiredHits = consensusMode == "Any Window" ? 1 : consensusMode == "Majority (2 of 3)" ? 2 : 3
+bool explicitFallback = not deltaValid and missingMode == "Volume-Only Fallback"
+bool legacyDataAllowed = deltaValid or detectMethod == "Volume Only" or explicitFallback
+string effectiveMethod = explicitFallback ? "Volume Only" : detectMethod
+bool clusterBig = legacyDataAllowed and f_detect(vb >= requiredHits, deltaValid and db >= requiredHits, effectiveMethod)
+bool clusterMediumPlus = legacyDataAllowed and f_detect(vm >= requiredHits, deltaValid and dm >= requiredHits, effectiveMethod)
+bool clusterSmallPlus = legacyDataAllowed and f_detect(vs >= requiredHits, deltaValid and ds >= requiredHits, effectiveMethod)
+int legacyTier = clusterBig ? 3 : clusterMediumPlus ? 2 : clusterSmallPlus ? 1 : 0
+int legacySide = explicitFallback ? 0 : classifyMode == "Candle Direction" ? (close > open ? 1 : close < open ? -1 : 0) : not deltaValid ? 0 : classifyMode == "Delta Direction" ? (delta > 0 ? 1 : delta < 0 ? -1 : 0) : close > open and delta > 0 ? 1 : close < open and delta < 0 ? -1 : 0
+BarData bar = BarData.new(bar_index, time_close, open, high, low, close, volume, atr, baseline, baselineStatus, rvol, rvolTier, legacyTier, baselineValid, buyVolume, sellVolume, delta, absDelta, deltaPct, deltaValid, deltaSource, deltaCoverage, efficiency, rangeAtr, closeLocation, upperWick, lowerWick)
+
+[pdh, pdl] = request.security(syminfo.tickerid, "1D", [high[1], low[1]], lookahead = barmerge.lookahead_on)
+var int dailyKnownBar = na
+if barstate.isconfirmed and (timeframe.change("1D") or na(dailyKnownBar))
+    dailyKnownBar := bar_index
+float chartVwap = ta.vwap(hlc3)
+float pivotHigh = ta.pivothigh(high, pivotLeft, pivotRight)
+float pivotLow = ta.pivotlow(low, pivotLeft, pivotRight)
+var float swingHigh = na
+var float swingLow = na
+var int swingHighBar = na
+var int swingLowBar = na
+var int swingHighKnown = na
+var int swingLowKnown = na
+var float eqHigh = na
+var float eqLow = na
+var int eqHighKnown = na
+var int eqLowKnown = na
+var array<Gap> gaps = array.new<Gap>()
+var array<TestedLevel> tested = array.new<TestedLevel>()
+
+f_add_level(array<float> prices, array<string> names, array<int> known, float price, string name, int knownBar, bool enabled) =>
+    if enabled and not na(price)
+        array.push(prices, price)
+        array.push(names, name)
+        array.push(known, knownBar)
+
+f_location(int side, array<float> prices, array<string> names, array<int> known, array<TestedLevel> visits) =>
+    Location best = Location.new()
+    float bestDistance = na
+    if array.size(prices) > 0
+        for j = 0 to array.size(prices) - 1
+            float level = array.get(prices, j)
+            string name = array.get(names, j)
+            float distance = math.abs((side == 1 ? low : high) - level)
+            bool canSweep = name != "VWAP" and name != "FVG"
+            bool swept = canSweep and f_sweep(side, side == 1 ? low : high, close, level, sweepTicks * syminfo.mintick, reclaimTicks * syminfo.mintick)
+            bool near = distance <= proximity
+            int tests = 0
+            string key = str.tostring(side) + name
+            int found = -1
+            if array.size(visits) > 0
+                for k = 0 to array.size(visits) - 1
+                    TestedLevel t = array.get(visits, k)
+                    if t.name == key and t.price == level
+                        found := k
+            bool touch = high >= level and low <= level
+            if barstate.isconfirmed
+                if found == -1
+                    TestedLevel t = TestedLevel.new(key, level, touch ? 1 : 0, touch)
+                    array.push(visits, t)
+                    tests := t.count
+                else
+                    TestedLevel t = array.get(visits, found)
+                    t.count += touch and not t.inside ? 1 : 0
+                    t.inside := touch
+                    tests := t.count
+            if (near or swept) and (na(bestDistance) or swept and not best.sweep or swept == best.sweep and distance < bestDistance)
+                best := Location.new(level, name, array.get(known, j), distance / syminfo.mintick, swept, near, tests)
+                bestDistance := distance
+    while array.size(visits) > 100
+        array.shift(visits)
+    best
+
+f_break_level(int side, array<float> prices, array<string> names, array<int> known) =>
+    Location found = Location.new()
+    if array.size(prices) > 0 and not na(close[1])
+        for j = 0 to array.size(prices) - 1
+            float level = array.get(prices, j)
+            bool crosses = side == 1 ? close[1] <= level and close > level + confirmTicks * syminfo.mintick : close[1] >= level and close < level - confirmTicks * syminfo.mintick
+            if crosses and (na(found.price) or math.abs(close - level) < math.abs(close - found.price))
+                found := Location.new(level, "BREAK " + array.get(names, j), array.get(known, j), math.abs(close - level) / syminfo.mintick, false, true, 0)
+    found
+
+array<float> lowerPrices = array.new<float>()
+array<float> upperPrices = array.new<float>()
+array<string> lowerNames = array.new<string>()
+array<string> upperNames = array.new<string>()
+array<int> lowerKnown = array.new<int>()
+array<int> upperKnown = array.new<int>()
+f_add_level(lowerPrices, lowerNames, lowerKnown, pdl, "PDL", dailyKnownBar, usePD)
+f_add_level(upperPrices, upperNames, upperKnown, pdh, "PDH", dailyKnownBar, usePD)
+f_add_level(lowerPrices, lowerNames, lowerKnown, sessionLow, "SESSION LOW", sessionLowBar, useSession and inSession and not newSession)
+f_add_level(upperPrices, upperNames, upperKnown, sessionHigh, "SESSION HIGH", sessionHighBar, useSession and inSession and not newSession)
+f_add_level(lowerPrices, lowerNames, lowerKnown, eqLow, "EQL", eqLowKnown, useEqual)
+f_add_level(upperPrices, upperNames, upperKnown, eqHigh, "EQH", eqHighKnown, useEqual)
+f_add_level(lowerPrices, lowerNames, lowerKnown, swingLow, "SWING LOW", swingLowKnown, useStructure)
+f_add_level(upperPrices, upperNames, upperKnown, swingHigh, "SWING HIGH", swingHighKnown, useStructure)
+f_add_level(lowerPrices, lowerNames, lowerKnown, chartVwap[1], "VWAP", bar_index - 1, useVWAP and close >= chartVwap[1])
+f_add_level(upperPrices, upperNames, upperKnown, chartVwap[1], "VWAP", bar_index - 1, useVWAP and close <= chartVwap[1])
+f_add_level(lowerPrices, lowerNames, lowerKnown, manualSupport, "MANUAL SUPPORT", 0, manualSupportOn)
+f_add_level(upperPrices, upperNames, upperKnown, manualResistance, "MANUAL RESISTANCE", 0, manualResistanceOn)
+if useFVG and array.size(gaps) > 0
+    for gap in gaps
+        if bar_index > gap.born and bar_index - gap.born <= fvgAge
+            float testedEdge = gap.side == 1 ? gap.top : gap.bottom
+            if gap.side == 1
+                f_add_level(lowerPrices, lowerNames, lowerKnown, testedEdge, "FVG", gap.born, close >= gap.bottom)
+            else
+                f_add_level(upperPrices, upperNames, upperKnown, testedEdge, "FVG", gap.born, close <= gap.top)
+Location lowerLocation = f_location(1, lowerPrices, lowerNames, lowerKnown, tested)
+Location upperLocation = f_location(-1, upperPrices, upperNames, upperKnown, tested)
+Location buyBreak = f_break_level(1, upperPrices, upperNames, upperKnown)
+Location sellBreak = f_break_level(-1, lowerPrices, lowerNames, lowerKnown)
+bool allowBull = direction != "Bearish"
+bool allowBear = direction != "Bullish"
+bool rawAbsBull = f_absorption(1, rvol, deltaPct, priceValid and deltaValid, efficiency, lowerWick, closeLocation, lowerLocation.near or lowerLocation.sweep, requireLocation, rvEvent, deltaMin, absBody, absWick, absBullClose, absJoin == "AND")
+bool rawAbsBear = f_absorption(-1, rvol, deltaPct, priceValid and deltaValid, efficiency, upperWick, closeLocation, upperLocation.near or upperLocation.sweep, requireLocation, rvEvent, deltaMin, absBody, absWick, absBearClose, absJoin == "AND")
+bool rawInitBuy = f_initiative(1, rvol, deltaPct, priceValid and deltaValid, efficiency, closeLocation, rangeAtr, close > open, not na(buyBreak.price), requireBreak, rvEvent, deltaMin, initBody, initBullClose, initRange)
+bool rawInitSell = f_initiative(-1, rvol, deltaPct, priceValid and deltaValid, efficiency, closeLocation, rangeAtr, close < open, not na(sellBreak.price), requireBreak, rvEvent, deltaMin, initBody, initBearClose, initRange)
+bool rawExBull = exhaustionOn and priceValid and rvol >= rvExtreme and not na(lowerLocation.price) and lowerLocation.name != "VWAP" and lowerLocation.name != "FVG" and low <= lowerLocation.price
+bool rawExBear = exhaustionOn and priceValid and rvol >= rvExtreme and not na(upperLocation.price) and upperLocation.name != "VWAP" and upperLocation.name != "FVG" and high >= upperLocation.price
+bool rawBalanced = priceValid and rvol >= rvEvent and (deltaValid or explicitFallback)
+
+f_proxy_band(int code, float level) =>
+    int side = code > 0 ? 1 : -1
+    bool initiative = math.abs(code) == 2
+    float minimum = minWidthTicks * syminfo.mintick
+    float maximum = maxWidthAtr * atr
+    float bodyLow = math.min(open, close)
+    float bodyHigh = math.max(open, close)
+    float bottom = side == 1 ? low : bodyHigh
+    float top = side == 1 ? bodyLow : high
+    string source = "CANDLE PROXY / Wick origin"
+    string note = ""
+    if initiative
+        bottom := side == 1 ? level : math.max(bodyLow, level - maximum)
+        top := side == 1 ? math.min(bodyHigh, level + maximum) : level
+        source := "CANDLE PROXY / Break body edge"
+    else if proxyMode == "Candle body edge"
+        bottom := side == 1 ? bodyLow : bodyHigh - (bodyHigh - bodyLow) * bodyFraction
+        top := side == 1 ? bodyLow + (bodyHigh - bodyLow) * bodyFraction : bodyHigh
+        source := "CANDLE PROXY / Body proxy"
+    else if proxyMode == "Full event range"
+        bottom := low
+        top := high
+        source := "CANDLE PROXY / Full range"
+    if top - bottom > maximum
+        note := "Width capped toward tested extreme"
+        if side == 1
+            top := bottom + maximum
+        else
+            bottom := top - maximum
+    // Round inward to traded tick increments; never expand a proxy beyond its source range.
+    top := math.floor(top / syminfo.mintick + 1e-9) * syminfo.mintick
+    bottom := math.ceil(bottom / syminfo.mintick - 1e-9) * syminfo.mintick
+    // No invented widening of absent wicks / tiny bodies. Reject undersized bands.
+    bool valid = not na(top) and not na(bottom) and top > bottom and top - bottom >= minimum and top - bottom <= maximum and (not initiative or level >= bodyLow and level <= bodyHigh)
+    RowBand.new(valid ? top : na, valid ? bottom : na, source, note = valid ? note : "No POI: minimum/maximum width or break body not satisfied")
+
+// Standard edition: no footprint dependency.
+
+f_score(Event event, bool confirmed, bool reaction) =>
+    BarData b = event.bar
+    int side = event.code > 0 ? 1 : -1
+    float volumePoints = b.rvol >= rvExtreme ? 1 : b.rvol >= rvVery ? 0.7 : b.rvol >= rvHigh ? 0.4 : 0
+    float magnitude = b.deltaValid ? math.abs(b.deltaPct) : 0
+    float deltaPoints = magnitude >= deltaExtreme ? 1 : magnitude >= deltaStrong ? 0.8 : magnitude >= deltaMin ? 0.5 : 0
+    float directionClose = side == 1 ? b.closeLocation : 1 - b.closeLocation
+    float pricePoints = math.abs(event.code) == 2 ? (b.efficiency + directionClose) / 2 : ((1 - b.efficiency) + (side == 1 ? b.lowerWick : b.upperWick) + directionClose) / 3
+    // Neutral volume has no directional price or delta evidence score.
+    event.volumeScore := scoring ? capVolume * volumePoints : 0
+    event.deltaScore := scoring and event.code != 0 ? capDelta * deltaPoints : 0
+    event.priceScore := scoring and event.code != 0 ? capPrice * pricePoints : 0
+    event.locationScore := scoring and event.code != 0 ? capLocation * (event.location.sweep ? 1 : not na(event.location.price) ? 0.6 : 0) : 0
+    event.followScore := scoring and confirmed and event.code != 0 ? capFollow * (2.0 / 3.0 + (reaction or event.band.qualified ? 1.0 / 3.0 : 0)) : 0
+    event.score := event.volumeScore + event.deltaScore + event.priceScore + event.locationScore + event.followScore
+    event.score
+
+f_tip(Event e) =>
+    BarData b = e.bar
+    string score = "V " + f_fmt(e.volumeScore) + " + D " + f_fmt(e.deltaScore) + " + P " + f_fmt(e.priceScore) + " + L " + f_fmt(e.locationScore) + " + F " + f_fmt(e.followScore)
+    "ID " + str.tostring(e.id) + " | " + f_name(e.code) + " | " + f_state(e.state) +
+     "\nOrigin bar " + str.tostring(b.index) + " | known-at " + str.tostring(e.knownBar) + " | confirmed " + str.tostring(e.confirmedBar) +
+     "\nOrigin close: " + str.format_time(b.stamp, "yyyy-MM-dd HH:mm:ss", selectedZone) +
+     "\nKnown-at: " + str.format_time(e.knownTime, "yyyy-MM-dd HH:mm:ss", selectedZone) +
+     "\nConfirmation: " + (na(e.confirmedTime) ? "pending" : str.format_time(e.confirmedTime, "yyyy-MM-dd HH:mm:ss", selectedZone)) +
+     "\nRVOL " + f_fmt(b.rvol) + " | RVOL tier " + str.tostring(b.tier) + " | legacy percentile tier " + str.tostring(b.legacyTier) +
+     "\nVolume " + f_fmt(b.vol) + " | baseline " + f_fmt(b.baseline) + " (" + b.baselineSource + ") | delta " + f_fmt(b.delta) + " (" + f_fmt(b.deltaPct) + "%)" +
+     "\nSource " + b.deltaSource + " | reliable " + str.tostring(b.deltaValid) + " | coverage " + f_fmt(b.coverage) +
+     "\nEfficiency " + f_fmt(b.efficiency) + " | close location " + f_fmt(b.closeLocation) + " | range/ATR " + f_fmt(b.rangeAtr) +
+     "\nContext " + e.location.name + " @ " + f_fmt(e.location.price) + " | known bar " + str.tostring(e.location.knownBar) + " | tests " + str.tostring(e.location.tests) + " | distance ticks " + f_fmt(e.location.distanceTicks) + " | sweep " + str.tostring(e.location.sweep) +
+     "\nBand [" + f_fmt(e.band.bottom) + ", " + f_fmt(e.band.top) + "] " + e.band.source + " | " + e.band.note +
+     "\nRetests at origin: 0 (live visit counts shown on each POI box/dashboard)" +
+     "\nCandidate invalidation: close " + (e.code > 0 ? "below " + f_fmt(b.l - invalidTicks * syminfo.mintick) : "above " + f_fmt(b.h + invalidTicks * syminfo.mintick)) +
+     "\nEvidence score " + f_fmt(e.score) + "/100: " + score +
+     (e.bar.deltaSource == "FOOTPRINT_AGGREGATED" ? "\nPer-bar row POC/VAH/VAL " + f_fmt(e.band.poc) + "/" + f_fmt(e.band.vah) + "/" + f_fmt(e.band.val) +
+     "\nRow buy/sell/delta " + f_fmt(e.band.buy) + "/" + f_fmt(e.band.sell) + "/" + f_fmt(e.band.delta) + " | imbalance " + e.band.imbalance + " | stack " + str.tostring(e.band.stacks) : "")
+
+f_priority(Event e) =>
+    math.abs(e.code) == 3 and e.state == 2 ? 60 : math.abs(e.code) == 1 and e.state == 2 ? 50 : math.abs(e.code) == 1 ? 40 : math.abs(e.code) == 2 and e.state == 2 ? 30 : math.abs(e.code) == 2 ? 20 : 10
+
+f_transition(Event e, string action) =>
+    "event=" + str.tostring(e.id) + " type=" + f_name(e.code) + " action=" + action + " origin=" + str.tostring(e.bar.index) + " known=" + str.tostring(e.knownBar) + " confirmed=" + str.tostring(e.confirmedBar) + " source=" + e.bar.deltaSource + " score=" + f_fmt(e.score) + "\n"
+
+f_zone_text(Zone z) =>
+    (z.side == 1 ? "SUP " : "RES ") + str.tostring(z.id) + " " + (z.state == 1 ? "CANDIDATE" : z.state == 2 ? "CONFIRMED" : z.state == 3 ? "RETESTED" : z.state == 4 ? "BROKEN" : "EXPIRED") + " · " + str.tostring(z.retests) + " visits"
+
+f_finish_zone(Zone z, int state, string reason = "Lifetime expired") =>
+    z.state := state
+    z.invalidReason := state == 4 ? "Break rule: " + breakMode : reason
+    z.rejectionPending := false
+    if not na(z.drawing)
+        box.set_right(z.drawing, bar_index)
+        box.set_extend(z.drawing, extend.none)
+        bool retain = state == 4 ? keepBroken : keepExpired
+        if retain
+            box.set_bgcolor(z.drawing, color.new(z.side == 1 ? supportColor : resistanceColor, 97))
+            box.set_border_color(z.drawing, color.new(color.gray, 85))
+            box.set_text(z.drawing, f_zone_text(z))
+        else
+            box.delete(z.drawing)
+            z.drawing := na
+    state
+
+f_zone_visible(Zone z) =>
+    showZones and (not highestOnly or z.event.score >= scoreThreshold)
+
+f_draw_zone(Zone z) =>
+    color c = z.side == 1 ? supportColor : resistanceColor
+    if f_zone_visible(z) and na(z.drawing)
+        // Left edge is when this region became known, never silently backdated after replacement.
+        z.drawing := box.new(z.createdBar, z.top, bar_index, z.bottom, xloc = xloc.bar_index, extend = extend.none, bgcolor = color.new(c, z.state == 1 ? 96 : zoneOpacity), border_color = color.new(c, z.state == 1 ? 75 : 30), border_width = z.state == 1 ? 1 : 2, text = f_zone_text(z), text_size = size.tiny, text_color = color.new(c, 15), force_overlay = true)
+    if not na(z.drawing)
+        box.set_right(z.drawing, bar_index)
+        box.set_bgcolor(z.drawing, color.new(c, z.state == 1 ? 96 : zoneOpacity))
+        box.set_border_color(z.drawing, color.new(c, z.state == 1 ? 75 : 30))
+        box.set_border_width(z.drawing, z.state == 1 ? 1 : 2)
+        box.set_text(z.drawing, f_zone_text(z))
+    0
+
+// Creation and confirmation both deduplicate. A pending region never displaces confirmed support.
+f_dedup(array<Zone> zones, Zone incoming) =>
+    bool accepted = true
+    if array.size(zones) > 0
+        for old in zones
+            bool overlap = old.id != incoming.id and old.state <= 3 and (old.state >= 2 or old.event.state <= 2) and old.side == incoming.side and f_overlap(incoming.side, incoming.top, incoming.bottom, old.side, old.top, old.bottom, dedupTicks * syminfo.mintick)
+            if overlap
+                bool stronger = f_prefer_zone(incoming.state, incoming.event.score, incoming.anchorBar, old.state == 1 and old.event.state == 2 ? 2 : old.state, old.event.score, old.anchorBar)
+                if not stronger
+                    accepted := false
+        if accepted
+            for old in zones
+                bool overlap = old.id != incoming.id and old.state <= 3 and (old.state >= 2 or old.event.state <= 2) and old.side == incoming.side and f_overlap(incoming.side, incoming.top, incoming.bottom, old.side, old.top, old.bottom, dedupTicks * syminfo.mintick)
+                if overlap
+                    f_finish_zone(old, 5, "Superseded by confirmed zone " + str.tostring(incoming.id))
+    accepted
+
+var array<Event> pending = array.new<Event>()
+var array<Zone> zones = array.new<Zone>()
+var array<label> labels = array.new<label>()
+var array<line> detailLines = array.new<line>()
+var label selectedDetail = na
+var int nextId = 0
+var string lastEventText = "NONE"
+Event mainEvent = na
+array<Event> newlyConfirmed = array.new<Event>()
+bool aAbsBullCandidate = false
+bool aAbsBearCandidate = false
+bool aAbsBullConfirmed = false
+bool aAbsBearConfirmed = false
+bool aInitBuy = false
+bool aInitSell = false
+bool aExhaust = false
+bool aSupport = false
+bool aResistance = false
+bool aRetest = false
+bool aRejected = false
+bool aBroken = false
+bool aHighScore = false
+float retestPrice = na
+float exportTop = na
+float exportBottom = na
+int exportState = 0
+string alertLog = ""
+
+// 1: freeze inputs above; 2: advance existing candidates. Only chart close may mutate state.
+if barstate.isconfirmed and contextual and supported
+    if array.size(pending) > 0
+        for i = array.size(pending) - 1 to 0
+            Event e = array.get(pending, i)
+            int side = e.code > 0 ? 1 : -1
+            int age = bar_index - e.bar.index
+            bool invalid = side == 1 ? close < e.bar.l - invalidTicks * syminfo.mintick : close > e.bar.h + invalidTicks * syminfo.mintick
+            bool confirms = side == 1 ? close > e.bar.h + confirmTicks * syminfo.mintick : close < e.bar.l - confirmTicks * syminfo.mintick
+            int window = absWindow
+            if math.abs(e.code) == 2
+                float level = e.hasBreak ? e.breakLevel : (e.bar.o + e.bar.c) / 2
+                bool held = side == 1 ? close > level + confirmTicks * syminfo.mintick : close < level - confirmTicks * syminfo.mintick
+                e.holds := held ? e.holds + 1 : 0
+                invalid := invalid or (side == 1 ? close < level - invalidTicks * syminfo.mintick : close > level + invalidTicks * syminfo.mintick)
+                confirms := e.holds >= acceptanceBars
+                window := 3
+            else if math.abs(e.code) == 3
+                // Later rejection needs both re-entry and progress away from the origin close.
+                confirms := side == 1 ? close > e.location.price + reclaimTicks * syminfo.mintick and close > e.bar.c : close < e.location.price - reclaimTicks * syminfo.mintick and close < e.bar.c
+                window := exhaustionWindow
+            e.state := f_candidate_state(invalid, confirms and priceValid, age, window)
+            if e.state != 1
+                if e.state == 2
+                    e.confirmedBar := bar_index
+                    e.confirmedTime := time_close
+                    f_score(e, true, false)
+                    array.push(newlyConfirmed, e)
+                    aAbsBullConfirmed := aAbsBullConfirmed or e.code == 1
+                    aAbsBearConfirmed := aAbsBearConfirmed or e.code == -1
+                    aInitBuy := aInitBuy or e.code == 2
+                    aInitSell := aInitSell or e.code == -2
+                    aExhaust := aExhaust or math.abs(e.code) == 3
+                    aHighScore := aHighScore or scoring and e.score >= scoreThreshold
+                    if na(mainEvent) or f_priority(e) > f_priority(mainEvent)
+                        mainEvent := e
+                alertLog += f_transition(e, f_state(e.state))
+                array.remove(pending, i)
+    // 3: advance existing POIs before creating any new event or POI.
+    if array.size(zones) > 0
+        for z in zones
+            if z.state <= 3 and bar_index >= z.expiryBar
+                f_finish_zone(z, 5)
+            if z.state == 1
+                if z.event.state == 2
+                    z.state := 2
+                    z.confirmedBar := bar_index
+                    if f_dedup(zones, z)
+                        aSupport := aSupport or z.side == 1
+                        aResistance := aResistance or z.side == -1
+                        alertLog += "zone=" + str.tostring(z.id) + " CONFIRMED\n"
+                    else
+                        f_finish_zone(z, 5, "Deduplicated: stronger/newer region exists")
+                else if z.event.state > 2
+                    f_finish_zone(z, 5, "Candidate " + f_state(z.event.state))
+            if z.state <= 3
+                if bar_index >= z.expiryBar
+                    f_finish_zone(z, 5)
+                else if z.state >= 2 and bar_index > z.confirmedBar
+                    float buffer = breakMode == "X ATR beyond" ? breakAtr * atr : breakTicks * syminfo.mintick
+                    [count, broken] = f_break(z.side, z.top, z.bottom, close, high, low, buffer, breakMode, z.closeCount, breakCloses)
+                    z.closeCount := count
+                    if broken
+                        f_finish_zone(z, 4)
+                        aBroken := true
+                        alertLog += "zone=" + str.tostring(z.id) + " BROKEN\n"
+                    else if bar_index - z.confirmedBar >= retestDelay
+                        float penetration = retestPenetration * syminfo.mintick
+                        bool overlap = high >= z.bottom + penetration and low <= z.top - penetration and penetration <= z.top - z.bottom
+                        bool contact = high >= z.bottom and low <= z.top
+                        [visit, ready, exits] = f_visit(contact, overlap, z.armed, z.outside, retestExitBars)
+                        z.armed := ready
+                        z.outside := exits
+                        if visit
+                            z.state := 3
+                            z.retests += 1
+                            z.lastRetestBar := bar_index
+                            z.rejectionPending := retestRejection
+                            aRetest := true
+                            retestPrice := z.side == 1 ? z.top : z.bottom
+                            alertLog += "zone=" + str.tostring(z.id) + " RETEST visit=" + str.tostring(z.retests) + "\n"
+                        if z.rejectionPending
+                            bool rejected = bar_index > z.lastRetestBar and bar_index - z.lastRetestBar <= rejectionWindow and (z.side == 1 ? close > z.top and close > open : close < z.bottom and close < open)
+                            if rejected
+                                z.rejectionPending := false
+                                float priorScore = z.event.score
+                                f_score(z.event, true, true)
+                                aHighScore := aHighScore or scoring and priorScore < scoreThreshold and z.event.score >= scoreThreshold
+                                aRejected := true
+                                alertLog += "zone=" + str.tostring(z.id) + " RETEST_REJECTED\n"
+                            else if bar_index - z.lastRetestBar > rejectionWindow
+                                z.rejectionPending := false
+                if z.state <= 3
+                    f_draw_zone(z)
+                exportTop := z.top
+                exportBottom := z.bottom
+                exportState := z.state
+    // A previously suppressed candidate may now replace weaker confirmed geometry.
+    // Its successor starts here, never at the earlier origin or confirmation candle of the old zone.
+    for e in newlyConfirmed
+        bool alreadyKnown = false
+        for z in zones
+            if z.id == e.id
+                alreadyKnown := true
+        bool canZone = math.abs(e.code) == 1 or math.abs(e.code) == 2 and e.hasBreak or math.abs(e.code) == 3 and exhaustionZones
+        if not alreadyKnown and canZone and not na(e.band.top)
+            string kind = math.abs(e.code) == 1 ? (e.code > 0 ? "SUPPORT_ABSORPTION" : "RESISTANCE_ABSORPTION") : math.abs(e.code) == 2 ? (e.code > 0 ? "BREAKOUT_RETEST_SUPPORT" : "BREAKDOWN_RETEST_RESISTANCE") : "EXHAUSTION_REJECTION"
+            Zone z = Zone.new(e.id, kind, e, e.code > 0 ? 1 : -1, e.band.top, e.band.bottom, e.bar.index, bar_index, time_close, expiryBar = bar_index + zoneExpiry, confirmedBar = bar_index, state = 2)
+            if f_dedup(zones, z)
+                array.push(zones, z)
+                f_draw_zone(z)
+                aSupport := aSupport or z.side == 1
+                aResistance := aResistance or z.side == -1
+                exportTop := z.top
+                exportBottom := z.bottom
+                exportState := z.state
+                alertLog += "zone=" + str.tostring(z.id) + " CREATED CONFIRMED successor\n"
+    // 4: classify new origin candidates. Keep raw flags, arbitrate the main chart marker below.
+    // An extreme test is tracked alongside other events, but cannot emit EX before future failure.
+    array<int> newCodes = array.new<int>()
+    int primary = allowBull and rawAbsBull ? 1 : allowBear and rawAbsBear ? -1 : allowBull and rawInitBuy ? 2 : allowBear and rawInitSell ? -2 : 0
+    if primary != 0 or rawBalanced and not (rawAbsBull or rawAbsBear or rawInitBuy or rawInitSell)
+        array.push(newCodes, primary)
+    if allowBull and rawExBull
+        array.push(newCodes, 3)
+    if allowBear and rawExBear
+        array.push(newCodes, -3)
+    for code in newCodes
+        nextId += 1
+        Location loc = code == 2 ? buyBreak : code == -2 ? sellBreak : code > 0 ? lowerLocation : code < 0 ? upperLocation : Location.new()
+        bool hasBreak = math.abs(code) == 2 and not na(loc.price)
+        RowBand band = code == 0 ? RowBand.new() : f_proxy_band(code, hasBreak ? loc.price : na)
+        // Standard edition: no footprint dependency.
+        bool immediate = code == 0 or math.abs(code) == 2 and initMode == "Immediate Closed-Bar"
+        Event e = Event.new(nextId, code, immediate ? 2 : 1, bar, loc, band, bar_index, time_close, hasBreak = hasBreak, breakLevel = hasBreak ? loc.price : na)
+        if immediate
+            e.confirmedBar := bar_index
+            e.confirmedTime := time_close
+        f_score(e, immediate, false)
+        if not immediate
+            array.push(pending, e)
+        aAbsBullCandidate := aAbsBullCandidate or code == 1
+        aAbsBearCandidate := aAbsBearCandidate or code == -1
+        aInitBuy := aInitBuy or immediate and code == 2
+        aInitSell := aInitSell or immediate and code == -2
+        aHighScore := aHighScore or math.abs(code) != 3 and scoring and e.score >= scoreThreshold
+        if math.abs(code) != 3
+            alertLog += f_transition(e, f_state(e.state))
+            if na(mainEvent) or f_priority(e) > f_priority(mainEvent)
+                mainEvent := e
+        bool canZone = math.abs(code) == 1 or math.abs(code) == 2 and hasBreak
+        if canZone and not na(band.top) and not na(band.bottom)
+            string kind = math.abs(code) == 1 ? (code > 0 ? "SUPPORT_ABSORPTION" : "RESISTANCE_ABSORPTION") : math.abs(code) == 2 ? (code > 0 ? "BREAKOUT_RETEST_SUPPORT" : "BREAKDOWN_RETEST_RESISTANCE") : "EXHAUSTION_REJECTION"
+            Zone z = Zone.new(e.id, kind, e, code > 0 ? 1 : -1, band.top, band.bottom, bar_index, bar_index, time_close, expiryBar = bar_index + zoneExpiry, confirmedBar = immediate ? bar_index : na, state = immediate ? 2 : 1)
+            if f_dedup(zones, z)
+                array.push(zones, z)
+                f_draw_zone(z)
+                aSupport := aSupport or z.side == 1
+                aResistance := aResistance or z.side == -1
+                exportTop := z.top
+                exportBottom := z.bottom
+                exportState := z.state
+                alertLog += "zone=" + str.tostring(z.id) + " CREATED " + f_state(e.state) + " source=" + band.source + "\n"
+    // 5: bound active state and drawings. Eviction is explicit expiry, never silent geometry mutation.
+    while array.size(pending) > 100
+        Event evicted = array.shift(pending)
+        evicted.state := 4
+    int activeCount = 0
+    for z in zones
+        if z.state <= 3
+            activeCount += 1
+    while activeCount > maxZones
+        int worst = -1
+        float lowest = na
+        if array.size(zones) > 0
+            for j = 0 to array.size(zones) - 1
+                Zone z = array.get(zones, j)
+                if z.state <= 3 and (na(lowest) or z.event.score < lowest)
+                    worst := j
+                    lowest := z.event.score
+        if worst >= 0
+            f_finish_zone(array.get(zones, worst), 5, "Active-zone capacity eviction")
+        activeCount -= 1
+    int historyCount = 0
+    for z in zones
+        historyCount += z.state > 3 ? 1 : 0
+    if array.size(zones) > 0
+        int j = 0
+        while j < array.size(zones)
+            Zone z = array.get(zones, j)
+            if z.state > 3 and (historyCount > maxHistory or na(z.drawing))
+                box.delete(z.drawing)
+                array.remove(zones, j)
+                historyCount -= 1
+            else
+                j += 1
+
+// CVD is unavailable for the rest of a damaged session; a source change also breaks coherence.
+if barstate.isconfirmed and inSession and calculateCvd
+    [nextCvd, continuous, nextSource] = f_cvd_step(sessionCvd, cvdCoherent, cvdSource, delta, deltaValid, deltaSource)
+    sessionCvd := nextCvd
+    cvdCoherent := continuous
+    cvdSource := nextSource
+float cvdValue = inSession and calculateCvd and cvdCoherent and deltaValid ? sessionCvd : na
+float divLow = ta.pivotlow(low, divLeft, divRight)
+float divHigh = ta.pivothigh(high, divLeft, divRight)
+var float prevDivLow = na
+var float prevDivHigh = na
+var float prevDivLowCvd = na
+var float prevDivHighCvd = na
+var int prevDivLowAnchor = na
+var int prevDivHighAnchor = na
+var int prevDivLowBar = na
+var int prevDivHighBar = na
+bool divergenceBull = false
+bool divergenceBear = false
+if barstate.isconfirmed and showDivergence and calculateCvd and contextual
+    if not na(divLow)
+        divergenceBull := allowBull and f_divergence(1, divLow, prevDivLow, priceValid[divRight] ? cvdValue[divRight] : na, prevDivLowCvd, sessionAnchor[divRight], prevDivLowAnchor, bar_index - divRight - prevDivLowBar, divMax, divMin)
+        prevDivLow := divLow
+        prevDivLowCvd := priceValid[divRight] ? cvdValue[divRight] : na
+        prevDivLowAnchor := sessionAnchor[divRight]
+        prevDivLowBar := bar_index - divRight
+    if not na(divHigh)
+        divergenceBear := allowBear and f_divergence(-1, divHigh, prevDivHigh, priceValid[divRight] ? cvdValue[divRight] : na, prevDivHighCvd, sessionAnchor[divRight], prevDivHighAnchor, bar_index - divRight - prevDivHighBar, divMax, divMin)
+        prevDivHigh := divHigh
+        prevDivHighCvd := priceValid[divRight] ? cvdValue[divRight] : na
+        prevDivHighAnchor := sessionAnchor[divRight]
+        prevDivHighBar := bar_index - divRight
+
+// Publish source context only AFTER evaluating this bar against previously known levels.
+if barstate.isconfirmed
+    if inSession
+        if na(sessionHigh) or high > sessionHigh
+            sessionHigh := high
+            sessionHighBar := bar_index
+        if na(sessionLow) or low < sessionLow
+            sessionLow := low
+            sessionLowBar := bar_index
+        if slotMode and slotCompatible and slotRing >= 0
+            f_slot_store(slotValues, slotSeen, slotRing, sessionSlot, volume)
+    float equalTolerance = math.max(equalTicks * syminfo.mintick, equalAtr * atr)
+    if not na(pivotLow)
+        int separation = bar_index - pivotRight - swingLowBar
+        if not na(swingLow) and separation >= equalMinSep and separation <= equalMaxSep and math.abs(pivotLow - swingLow) <= equalTolerance
+            eqLow := math.min(swingLow, pivotLow)
+            eqLowKnown := bar_index
+        swingLow := pivotLow
+        swingLowBar := bar_index - pivotRight
+        swingLowKnown := bar_index
+    if not na(pivotHigh)
+        int separation = bar_index - pivotRight - swingHighBar
+        if not na(swingHigh) and separation >= equalMinSep and separation <= equalMaxSep and math.abs(pivotHigh - swingHigh) <= equalTolerance
+            eqHigh := math.max(swingHigh, pivotHigh)
+            eqHighKnown := bar_index
+        swingHigh := pivotHigh
+        swingHighBar := bar_index - pivotRight
+        swingHighKnown := bar_index
+    if useFVG
+        if array.size(gaps) > 0
+            for j = array.size(gaps) - 1 to 0
+                Gap gap = array.get(gaps, j)
+                if bar_index - gap.born > fvgAge or (gap.side == 1 ? close < gap.bottom : close > gap.top)
+                    array.remove(gaps, j)
+        float minimumGap = fvgUnits == "Ticks" ? fvgMin * syminfo.mintick : math.abs(close[1]) * fvgMin / 100
+        if not na(high[2]) and low > high[2] and low - high[2] >= minimumGap
+            array.push(gaps, Gap.new(1, low, high[2], bar_index))
+        if not na(low[2]) and high < low[2] and low[2] - high >= minimumGap
+            array.push(gaps, Gap.new(-1, low[2], high, bar_index))
+        while array.size(gaps) > 30
+            array.shift(gaps)
+
+// Main chart: exactly one selected contextual event label/marker per close.
+if barstate.isconfirmed and contextual and not na(mainEvent)
+    Event e = mainEvent
+    bool tierVisible = e.bar.tier == 3 ? showBig : e.bar.tier == 2 ? showMedium : showSmall
+    bool visible = e.code != 0 or showNeutral and tierVisible
+    visible := visible and (not highestOnly or e.score >= scoreThreshold)
+    lastEventText := f_name(e.code) + " " + f_state(e.state)
+    if visible
+        float offset = math.max(markerTicks * syminfo.mintick, markerAtr * atr)
+        float y = e.code < 0 ? high + offset : low - offset
+        color c = e.code > 0 ? supportColor : e.code < 0 ? resistanceColor : neutralColor
+        string style = markerShape == "Circle" ? label.style_circle : markerShape == "Diamond" ? label.style_diamond : e.code < 0 ? label.style_triangledown : label.style_triangleup
+        string title = eventLabels ? f_abbr(e.code) + (e.state == 1 ? "?" : "") : ""
+        title += scoreLabels and scoring and e.score >= scoreThreshold ? " " + str.tostring(e.score, "#") : ""
+        label marker = label.new(bar_index, y, title, xloc = xloc.bar_index, yloc = yloc.price, color = color.new(c, markerOpacity), style = style, textcolor = chart.fg_color, size = f_size(markerSize), tooltip = f_tip(e), force_overlay = true)
+        e.marker := marker
+        array.push(labels, marker)
+        // Standard edition: no footprint dependency.
+if barstate.isconfirmed and contextual and (divergenceBull or divergenceBear)
+    bool bull = divergenceBull
+    float offset = math.max(markerTicks * syminfo.mintick, markerAtr * atr) * 2
+    label divergence = label.new(bar_index, bull ? low - offset : high + offset, "DIV", style = label.style_none, textcolor = bull ? supportColor : resistanceColor, size = size.tiny, tooltip = "CVD divergence confirmed here; price pivot originated " + str.tostring(divRight) + " bars earlier. Supporting context only; no standalone POI.", force_overlay = true)
+    array.push(labels, divergence)
+
+[legacyBuy, legacySell, legacyMixed] = switch colorPreset
+    "Classic" => [color.new(#00ff00, 40), color.new(#ff0000, 20), color.new(#ffd600, 30)]
+    "Aqua" => [color.new(#00bfff, 40), color.new(#ff8c00, 20), color.new(#9932cc, 30)]
+    "Cosmic" => [color.new(#49ffce, 40), color.new(#9932cc, 20), color.new(#ffd600, 30)]
+    "Cyber" => [color.new(#00cccc, 20), color.new(#ff6600, 40), color.new(#ffd600, 30)]
+    "Neon" => [color.new(#ffff00, 40), color.new(#ff00ff, 20), color.new(#9932cc, 30)]
+    => [buyColorInput, sellColorInput, mixColorInput]
+bool legacyVisible = barstate.isconfirmed and supported and priceValid and not contextual and (legacyTier == 3 ? legacyBig : legacyTier == 2 ? legacyMedium : legacyTier == 1 and legacySmall) and (legacySide == 0 or legacySide == 1 and allowBull or legacySide == -1 and allowBear)
+float legacyY = legacySide < 0 ? high : low
+color legacyColor = legacySide > 0 ? legacyBuy : legacySide < 0 ? legacySell : legacyMixed
+plotshape(legacyVisible and legacyTier == 1 ? legacyY : na, title = "Small legacy cluster", style = shape.circle, location = location.absolute, color = legacyColor, size = size.normal, force_overlay = true)
+plotshape(legacyVisible and legacyTier == 2 ? legacyY : na, title = "Medium legacy cluster", style = shape.circle, location = location.absolute, color = legacyColor, size = size.large, force_overlay = true)
+plotshape(legacyVisible and legacyTier == 3 ? legacyY : na, title = "Big legacy cluster", style = shape.circle, location = location.absolute, color = legacyColor, size = size.huge, force_overlay = true)
+float legacyAverage = ta.sma(volume[1], midLen)
+float legacyRatio = math.sum(not na(volume[1]) ? 1 : 0, midLen) == midLen and legacyAverage > 0 ? volume / legacyAverage : na
+if legacyVisible and legacyLabels
+    string v = str.tostring(volume, format.volume)
+    string d = deltaValid ? str.tostring(delta, format.volume) : "n/a"
+    string ratio = f_fmt(legacyRatio) + "x"
+    string title = labelContent == "Volume" ? v : labelContent == "Delta" ? d : labelContent == "Ratio" ? ratio : labelContent == "Vol + Delta" ? v + "\n" + d : v + "\n" + ratio
+    string tip = "Legacy tier " + str.tostring(legacyTier) + " | side " + (legacySide == 1 ? "BUY" : legacySide == -1 ? "SELL" : "MIXED") + "\nVolume " + v + " | delta " + d + " | prior-bar ratio " + ratio + "\nMethod " + detectMethod + " | effective " + effectiveMethod + " | classification " + classifyMode + "\nVolume window votes S/M/B " + str.tostring(vs) + "/" + str.tostring(vm) + "/" + str.tostring(vb) + "\nDelta window votes S/M/B " + str.tostring(ds) + "/" + str.tostring(dm) + "/" + str.tostring(db) + "\n" + (explicitFallback ? "VOLUME-ONLY FALLBACK" : deltaSource) + " | " + deltaQuality
+    array.push(labels, label.new(bar_index, legacyY, title, style = label.style_label_center, color = color.new(legacyColor, 100), textcolor = chart.fg_color, size = size.small, tooltip = tip, force_overlay = true))
+if barstate.isconfirmed
+    while array.size(labels) > maxEvents
+        label.delete(array.shift(labels))
+    while array.size(detailLines) > maxEvents * 2
+        line.delete(array.shift(detailLines))
+
+plotshape(barstate.isconfirmed and aRetest ? retestPrice : na, title = "POI retest", style = shape.circle, location = location.absolute, color = neutralColor, size = size.tiny, force_overlay = true)
+plot(barstate.isconfirmed and paneMode == "Delta Histogram" and deltaValid ? delta : na, "Delta histogram", color = delta >= 0 ? supportColor : resistanceColor, style = plot.style_columns)
+plot(barstate.isconfirmed and paneMode == "Normalized Delta %" and deltaValid ? deltaPct : na, "Delta percent (%)", color = deltaPct >= 0 ? supportColor : resistanceColor, style = plot.style_columns)
+plot(barstate.isconfirmed and paneMode == "Session CVD" and not newSession ? cvdValue : na, "Session CVD", color = supportColor, style = plot.style_linebr)
+plot(paneMode != "Hidden" ? 0 : na, "Zero", color = color.new(color.gray, 70))
+plot(paneMode == "Normalized Delta %" and percentLines ? deltaMin : na, "Positive delta threshold (%)", color = color.new(supportColor, 65))
+plot(paneMode == "Normalized Delta %" and percentLines ? -deltaMin : na, "Negative delta threshold (%)", color = color.new(resistanceColor, 65))
+
+// Compact dashboard on price chart, with last closed-bar data and no intrabar signal claims.
+string tablePosition = dashboardPosition == "Top Left" ? position.top_left : dashboardPosition == "Bottom Right" ? position.bottom_right : dashboardPosition == "Bottom Left" ? position.bottom_left : position.top_right
+var table panel = table.new(tablePosition, 2, 11, bgcolor = color.new(chart.bg_color, dashboardOpacity), force_overlay = true)
+var string closedSource = "NONE"
+var string closedQuality = "Waiting for close"
+var string closedRvol = "n/a"
+var string closedDelta = "n/a"
+var string closedWarning = "Warm-up"
+var string closedSupport = "none"
+var string closedResistance = "none"
+var int closedActive = 0
+if barstate.isconfirmed
+    closedSource := deltaSource
+    closedQuality := deltaQuality + (deltaSource == "LTF_ESTIMATE" or deltaSource == "STANDARD_FALLBACK" ? " | " + lowerTF + " | vol coverage " + f_fmt(deltaCoverage * 100) + "%" : "")
+    closedRvol := f_fmt(rvol) + "x | " + baselineStatus
+    closedDelta := f_fmt(deltaPct) + "%"
+    closedWarning := not supported ? "Use standard intraday candles" : na(volume) or volume <= 0 ? "No positive volume" : engineWarning != "" ? engineWarning : not ltfCompatible and deltaSource != "FOOTPRINT_AGGREGATED" ? "Invalid LTF: must be strictly lower" : not deltaAvailable ? "No lower-TF coverage" : not deltaValid ? "Degraded delta: signals disabled" : not baselineValid ? "RVOL warm-up / unavailable" : "Closed-bar signals only"
+    closedWarning += calculateCvd and inSession and not cvdCoherent ? " | CVD incomplete until next session" : ""
+    closedActive := 0
+    float nearestSupport = na
+    float nearestResistance = na
+    closedSupport := "none"
+    closedResistance := "none"
+    for z in zones
+        if z.state <= 3
+            closedActive += 1
+            if z.state >= 2
+                float distance = math.max(0, math.max(z.bottom - close, close - z.top))
+                if z.side == 1 and (na(nearestSupport) or distance < nearestSupport)
+                    nearestSupport := distance
+                    closedSupport := f_fmt(z.bottom) + "–" + f_fmt(z.top) + " #" + str.tostring(z.id) + " v" + str.tostring(z.retests)
+                if z.side == -1 and (na(nearestResistance) or distance < nearestResistance)
+                    nearestResistance := distance
+                    closedResistance := f_fmt(z.bottom) + "–" + f_fmt(z.top) + " #" + str.tostring(z.id) + " v" + str.tostring(z.retests)
+if barstate.islast
+    if dashboard
+        array<string> keys = array.from("Data engine", "Delta source", "Delta quality", "RVOL", "Delta %", "Current event", "Active support", "Active resistance", "Active POIs", "Status", "Legend")
+        array<string> values = array.from(engine, closedSource, closedQuality, closedRvol, closedDelta, lastEventText, closedSupport, closedResistance, str.tostring(closedActive), closedWarning, "AB absorption · IB/IS initiative · EX failed auction · DIV divergence · ? candidate")
+        for j = 0 to 10
+            table.cell(panel, 0, j, array.get(keys, j), text_color = chart.fg_color, text_size = f_size(dashboardSize))
+            table.cell(panel, 1, j, array.get(values, j), text_color = j == 9 ? neutralColor : chart.fg_color, text_size = f_size(dashboardSize))
+    else
+        table.clear(panel, 0, 0, 1, 10)
+
+// Data Window: zone values identify the last zone touched by this bar's processing, not all zones.
+plot(barstate.isconfirmed ? rvol : na, "RVOL", display = display.data_window)
+plot(barstate.isconfirmed ? delta : na, "Delta", display = display.data_window)
+plot(barstate.isconfirmed ? deltaPct : na, "DeltaPct", display = display.data_window)
+plot(barstate.isconfirmed and not na(mainEvent) ? mainEvent.code : 0, "EventCode", display = display.data_window)
+plot(barstate.isconfirmed and not na(mainEvent) ? mainEvent.score : na, "EventScore", display = display.data_window)
+plot(exportTop, "ZoneTop", display = display.data_window)
+plot(exportBottom, "ZoneBottom", display = display.data_window)
+plot(exportState, "ZoneStateCode", display = display.data_window)
+plot(barstate.isconfirmed ? (deltaSource == "FOOTPRINT_AGGREGATED" ? 2 : deltaSource == "STANDARD_FALLBACK" ? 3 : deltaSource == "LTF_ESTIMATE" ? 1 : 0) : na, "DeltaSourceCode", display = display.data_window)
+plot(barstate.isconfirmed ? (rawAbsBull ? 1 : 0) + (rawAbsBear ? 2 : 0) + (rawInitBuy ? 4 : 0) + (rawInitSell ? 8 : 0) + (rawExBull ? 16 : 0) + (rawExBear ? 32 : 0) + (rawBalanced ? 64 : 0) : na, "RawEventFlags", display = display.data_window)
+plot(barstate.isconfirmed ? deltaCoverage : na, "DeltaCoverage", display = display.data_window)
+plot(barstate.isconfirmed and deltaValid ? 1 : 0, "DeltaReliable", display = display.data_window)
+
+bool unavailable = not deltaValid or engineWarning != ""
+bool aUnavailable = barstate.isconfirmed and dataAlerts and unavailable and not unavailable[1]
+alertcondition(aAbsBullCandidate, "Bullish absorption candidate", "Bullish absorption CANDIDATE on closed {{ticker}} {{interval}} bar. RVOL={{plot(\"RVOL\")}}")
+alertcondition(aAbsBearCandidate, "Bearish absorption candidate", "Bearish absorption CANDIDATE on closed {{ticker}} {{interval}} bar.")
+alertcondition(aAbsBullConfirmed, "Bullish absorption confirmed", "Bullish absorption CONFIRMED now on {{ticker}} {{interval}}.")
+alertcondition(aAbsBearConfirmed, "Bearish absorption confirmed", "Bearish absorption CONFIRMED now on {{ticker}} {{interval}}.")
+alertcondition(aInitBuy, "Initiative buy confirmed", "Initiative buying confirmed on {{ticker}} {{interval}}.")
+alertcondition(aInitSell, "Initiative sell confirmed", "Initiative selling confirmed on {{ticker}} {{interval}}.")
+alertcondition(aExhaust, "Failed auction confirmed", "Failed auction confirmed now; not known on the origin candle.")
+alertcondition(aSupport, "New support POI", "Support POI created or confirmed. Inspect candidate/confirmed status and zone ID.")
+alertcondition(aResistance, "New resistance POI", "Resistance POI created or confirmed. Inspect candidate/confirmed status and zone ID.")
+alertcondition(aRetest, "POI retested", "New visit to an active POI.")
+alertcondition(aRejected, "POI retest rejected", "Subsequent directional close rejected an active POI retest.")
+alertcondition(aBroken, "POI broken", "Active POI broken by the configured closed-bar rule.")
+alertcondition(aHighScore, "High-score event", "Event reached configured evidence score threshold; this is not a probability.")
+alertcondition(aUnavailable, "Footprint unavailable / delta unavailable", "Data became unavailable or degraded. Inspect the compact status panel.")
+alertcondition(legacyVisible and legacyTier == 3, "Big Cluster", "Big legacy cluster on a confirmed bar.")
+alertcondition(legacyVisible and legacyTier >= 2, "Med+ Cluster", "Medium or Big legacy cluster on a confirmed bar.")
+alertcondition(legacyVisible, "Any Cluster", "Legacy cluster on a confirmed bar.")
+if barstate.isconfirmed and dynamicAlerts and alertLog != ""
+    alert(alertLog, alert.freq_once_per_bar_close)

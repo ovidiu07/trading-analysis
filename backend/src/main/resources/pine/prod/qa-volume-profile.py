@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import math
 import re
+import textwrap
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -26,9 +27,9 @@ HELPER = "update_ict_candidate(" + HELPER
 
 class Expression:
     """Translate only the scalar expression grammar used by the shared helper."""
-    TOKEN = re.compile(r'\s*("(?:[^"\\]|\\.)*"|\d+(?:\.\d+)?|[A-Za-z_]\w*|>=|<=|==|!=|[().,?:+*/<>-])')
+    TOKEN = re.compile(r'\s*("(?:[^"\\]|\\.)*"|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[A-Za-z_]\w*|>=|<=|==|!=|[().,?:+*/%<>-])')
     PRECEDENCE = {"or": 1, "and": 2, "==": 3, "!=": 3, "<": 3,
-                  ">": 3, "<=": 3, ">=": 3, "+": 4, "-": 4, "*": 5, "/": 5}
+                  ">": 3, "<=": 3, ">=": 3, "+": 4, "-": 4, "*": 5, "/": 5, "%": 5}
 
     def __init__(self, text):
         self.tokens = []
@@ -92,6 +93,8 @@ class Expression:
 
     @classmethod
     def translate(cls, text):
+        if text.startswith("[") and text.endswith("]"):
+            return "[" + ", ".join(cls.translate(part.strip()) for part in text[1:-1].split(",")) + "]"
         parser = cls(text)
         result = parser.parse()
         if parser.peek() is not None:
@@ -130,9 +133,12 @@ def load_function(helper, globals_=None):
             out = "if " + Expression.translate(stripped[3:]) + ":"
         elif stripped == "else":
             out = "else:"
+        elif re.search(r" [+-]= ", stripped):
+            left, op, right = re.split(r" ([+-]=) ", stripped, maxsplit=1)
+            out = left + " " + op + " " + Expression.translate(right)
         elif " := " in stripped or " = " in stripped:
             left, right = re.split(r"\s+(?::=|=)\s+", stripped, maxsplit=1)
-            left = re.sub(r"^(bool|int|float|string|LiquidityLevel)\s+", "", left)
+            left = re.sub(r"^(bool|int|float|string|LiquidityLevel|FlowZone|array<int>)\s+", "", left)
             out = left + " = " + Expression.translate(right)
         else:
             out = ("return " if index == len(body_lines) - 1 else "") + Expression.translate(stripped)
@@ -157,6 +163,166 @@ def one_helper(name):
 OBSERVED_START = load_function(one_helper("observed_session_start"))
 MISSING_FLOW = load_function(one_helper("traded_flow_missing"))
 ASSESSMENT = load_function(one_helper("assessment_status"))
+FLOW_VALID = load_function(one_helper("classified_flow_valid"))
+PRESSURE_GRADE = load_function(one_helper("pressure_grade"))
+PHASE_EVIDENCE = load_function(one_helper("phase_evidence"))
+PHASE_END = load_function(one_helper("phase_end"))
+PRESSURE_TRANSPARENCY = load_function(one_helper("pressure_transparency"))
+CANDLE_OVERLAY = load_function(one_helper("candle_overlay_enabled"))
+IMBALANCE_NEARBY = load_function(one_helper("imbalance_nearby"))
+IMBALANCE_LIFECYCLE = load_function(one_helper("imbalance_lifecycle"))
+ZONE_CVD_STEP = load_function(one_helper("pressure_zone_cvd_step"))
+ZONE_DIVERGENCE = load_function(one_helper("pressure_zone_divergence"))
+VWAP_STEP = load_function(one_helper("pressure_vwap_step"))
+VWAP_BIAS = load_function(one_helper("pressure_vwap_bias"))
+WINDOW_STEP = load_function(one_helper("pressure_window_step"))
+TRADE_BIAS = load_function(one_helper("pressure_trade_bias"))
+
+
+class PressureDisplayTests(unittest.TestCase):
+    def grade(self, delta, native=True, confirmed=True, rvol=2, neutral=5, directional=15, strong=45):
+        return PRESSURE_GRADE(delta, native, confirmed, rvol, 1.6, neutral, directional, strong)
+
+    def test_feed_arithmetic_checks(self):
+        self.assertTrue(FLOW_VALID(80, 20, 100, 60))
+        self.assertTrue(FLOW_VALID(20, 80, 100, -60))
+        self.assertFalse(FLOW_VALID(80, 20, 100, -60))
+        self.assertFalse(FLOW_VALID(80, 20, 90, 60))
+        self.assertFalse(FLOW_VALID(-10, 110, 100, -120))
+
+    def test_missing_and_zero_volume_never_valid(self):
+        self.assertFalse(FLOW_VALID(0, 0, 0, 0))
+        for index in range(4):
+            args = [80, 20, 100, 60]
+            args[index] = None
+            self.assertFalse(FLOW_VALID(*args))
+
+    def test_small_rounding_tolerance(self):
+        self.assertTrue(FLOW_VALID(80, 20, 100.000001, 60.000001))
+        self.assertFalse(FLOW_VALID(80, 20, 100.01, 60))
+
+    def test_pressure_sign_and_strength_across_all_percentages(self):
+        for delta in range(1, 101):
+            with self.subTest(delta=delta):
+                buy, sell = self.grade(delta), self.grade(-delta)
+                self.assertEqual(buy, -sell)
+                self.assertGreaterEqual(buy, 0)
+                self.assertLessEqual(sell, 0)
+                self.assertEqual(buy, 0 if delta < 5 else 1 if delta < 15 else 2 if delta < 45 else 3)
+
+    def test_missing_or_estimated_source_is_neutral(self):
+        for delta in [-100, -20, 20, 100]:
+            self.assertEqual(self.grade(delta, native=False), 0)
+        self.assertEqual(self.grade(None), 0)
+
+    def test_open_bar_is_neutral_even_with_extreme_delta(self):
+        for delta in [-100, 100]:
+            self.assertEqual(self.grade(delta, confirmed=False), 0)
+
+    def test_low_participation_never_gets_strong_colour(self):
+        for rvol in [None, 0, 1.599]:
+            self.assertEqual(self.grade(100, rvol=rvol), 1)
+            self.assertEqual(self.grade(-100, rvol=rvol), -1)
+        self.assertEqual(self.grade(100, rvol=1.6), 3)
+
+    def test_zero_delta_neutral_even_with_zero_neutral_band(self):
+        self.assertEqual(self.grade(0, neutral=0), 0)
+
+    def test_strict_neutral_band_cannot_be_overridden_by_directional(self):
+        self.assertEqual(self.grade(40, neutral=50), 0)
+        self.assertEqual(self.grade(50, neutral=50), 3)
+
+    def test_default_does_not_paint_artificial_price_segments(self):
+        self.assertIn('input.string("Pressure body", "Candle colouring"', TEXT)
+        self.assertEqual(TEXT.count('candleOverlayEnabled and not pressureBody and hasOrderFlowData ?'), 4)
+        self.assertIn('int candleGrade = pressure_grade(deltaPercent, candleNativeReady, barstate.isconfirmed', TEXT)
+        self.assertIn('bool candleNativeReady = chart.is_standard and useNative and hasOrderFlowData and pressureTotalsValid', TEXT)
+        self.assertNotIn('close', one_helper('pressure_grade'))
+
+    def test_original_layout_disables_both_replacements_and_barcolor(self):
+        self.assertFalse(CANDLE_OVERLAY(True, "Original layout"))
+        for mode in ["Original layout", "Pressure body", "Legacy delta fill"]:
+            self.assertFalse(CANDLE_OVERLAY(False, mode))
+        self.assertTrue(CANDLE_OVERLAY(True, "Pressure body"))
+        self.assertTrue(CANDLE_OVERLAY(True, "Legacy delta fill"))
+        self.assertIn('barcolor(candleOverlayEnabled ? color.new(priceDirectionColor, 100) : na)', TEXT)
+        for field in ["open", "high", "low", "close"]:
+            self.assertIn(f'candleOverlayEnabled ? {field} : na', TEXT)
+
+    def test_custom_opacity_respects_each_grade_both_sides(self):
+        for grade in range(-3, 4):
+            self.assertEqual(PRESSURE_TRANSPARENCY(grade, 1, 13, 37, 59), [59, 37, 13, 1][abs(grade)])
+            self.assertEqual(PRESSURE_TRANSPARENCY(grade, 0, 0, 0, 0), 0)
+            self.assertEqual(PRESSURE_TRANSPARENCY(grade, 100, 100, 100, 100), 100)
+
+    def test_candle_palette_independent_of_zone_palette(self):
+        hue = next(line for line in TEXT.splitlines() if line.startswith('color pressureHue ='))
+        self.assertIn('pressureBuyColorInput', hue)
+        self.assertIn('pressureSellColorInput', hue)
+        self.assertIn('pressureNeutralColorInput', hue)
+        self.assertNotIn('positiveDeltaColorInput', hue)
+        self.assertIn('pressureDirectionalOutlineInput ? color.new(pressureHue, 0) : pressureOutlineColorInput', TEXT)
+
+
+class AuctionPhaseTests(unittest.TestCase):
+    def evidence(self, **changes):
+        args = dict(valid=True, widthAtr=2.5, efficiency=0.2, rvol=1.2,
+                    lowAbsorptions=2, highAbsorptions=0, positionInRange=0.6,
+                    maxWidth=3, maxEfficiency=0.3, minimumAbsorptions=2)
+        args.update(changes)
+        return PHASE_EVIDENCE(**args)
+
+    def test_accumulation_requires_low_edge_absorption_and_recovery(self):
+        self.assertEqual(self.evidence(), 1)
+        self.assertEqual(self.evidence(lowAbsorptions=1), 0)
+        self.assertEqual(self.evidence(positionInRange=0.49), 0)
+
+    def test_distribution_is_symmetric(self):
+        self.assertEqual(self.evidence(lowAbsorptions=0, highAbsorptions=2, positionInRange=0.4), -1)
+        self.assertEqual(self.evidence(lowAbsorptions=0, highAbsorptions=2, positionInRange=0.51), 0)
+
+    def test_opposing_edge_absorption_is_ambiguous(self):
+        self.assertEqual(self.evidence(highAbsorptions=1), 0)
+        self.assertEqual(self.evidence(highAbsorptions=3), 0)
+
+    def test_trending_wide_or_inactive_ranges_do_not_qualify(self):
+        for changes in [dict(widthAtr=3.01), dict(efficiency=0.31), dict(rvol=0.99), dict(widthAtr=0)]:
+            self.assertEqual(self.evidence(**changes), 0)
+
+    def test_incomplete_native_window_or_warmup_blocks_phase(self):
+        for changes in [dict(valid=False), dict(widthAtr=None), dict(efficiency=None), dict(rvol=None)]:
+            self.assertEqual(self.evidence(**changes), 0)
+
+    def test_phase_threshold_boundaries(self):
+        self.assertEqual(self.evidence(widthAtr=3, efficiency=0.3, rvol=1, positionInRange=0.5), 1)
+
+    def test_breakout_requires_close_beyond_frozen_boundary(self):
+        for close in [100, 104, 110]:
+            self.assertEqual(PHASE_END(True, False, 10, 60, close, 100, 110), 0)
+        self.assertEqual(PHASE_END(True, False, 10, 60, 110.01, 100, 110), 1)
+        self.assertEqual(PHASE_END(True, False, 10, 60, 99.99, 100, 110), -1)
+
+    def test_gap_reset_or_expiry_is_not_a_directional_break(self):
+        self.assertEqual(PHASE_END(False, False, 10, 60, 120, 100, 110), 4)
+        self.assertEqual(PHASE_END(True, True, 10, 60, 120, 100, 110), 3)
+        self.assertEqual(PHASE_END(False, True, 10, 60, 120, 100, 110), 3)
+        self.assertEqual(PHASE_END(True, False, 61, 60, 120, 100, 110), 3)
+        self.assertEqual(PHASE_END(True, False, 60, 60, 105, 100, 110), 0)
+
+    def test_recognition_no_backdating_and_bounded_drawings(self):
+        self.assertIn('if showPhasesInput and barstate.isconfirmed', TEXT)
+        self.assertIn('phaseDirection == phaseDirection[1]', TEXT)
+        self.assertIn('AuctionPhase.new(phaseDirection, bar_index, phaseLow, phaseHigh)', TEXT)
+        self.assertIn('bar_index - lastPhaseEnd >= phaseWindow', TEXT)
+        self.assertIn('while auctionPhases.size() > phaseRetentionInput', TEXT)
+        self.assertNotIn('activePhase.bottom :=', TEXT)
+        self.assertNotIn('activePhase.top :=', TEXT)
+
+    def test_source_candle_imbalance_not_projected(self):
+        self.assertIn('if not localImbalance and wasActive\n                    box.set_right', TEXT)
+        self.assertIn('bestBuyStackRows := currentBuyStack', TEXT)
+        self.assertIn('bestSellStackRows := currentSellStack', TEXT)
+        self.assertIn('label.delete(oldDrawing.tag)', TEXT)
 
 
 LIQUIDITY_EVENT = load_function(one_helper("liquidity_event"))
@@ -182,6 +348,287 @@ class PineArray(list):
 
     def size(self):
         return len(self)
+
+    def get(self, index):
+        return self[index]
+
+    def sort(self, order=None):
+        super().sort()
+
+
+class DeltaPeriodScenarioTests(unittest.TestCase):
+    def test_production_appends_volume_even_when_price_extremes_do_not_change(self):
+        engine = TEXT.split("draw_pressure_zones() =>", 1)[1]
+        append = engine.split("sameCvdPeriod := sameCvdPeriod and", 1)[1].split("            count += 1", 1)[0]
+        append = textwrap.indent(textwrap.dedent("\n".join(append.splitlines()[1:])), "    ")
+        aggregate = load_function("aggregate(float top, float bottom, float buys, float sells, float high, float low, float barBuy, float barSell) =>\n" + append + "\n    [top, bottom, buys, sells]")
+        self.assertEqual(aggregate(110, 90, 100, 80, 105, 95, 20, 30), [110, 90, 120, 110])
+        self.assertEqual(aggregate(110, 90, 100, 80, 109, 85, 20, 30), [110, 85, 120, 110])
+        self.assertEqual(aggregate(110, 90, 100, 80, 115, 95, 20, 30), [115, 90, 120, 110])
+
+    def windows(self, minutes, missing=(), start=0, period=15, end=60):
+        active, previous, totals, completed = None, None, 0, []
+        duration = period * 60000
+        for minute in range(start, end, minutes):
+            if minute in missing:
+                continue
+            stamp, closing = minute * 60000, (minute + minutes) * 60000
+            bucket = stamp // duration * duration
+            step = WINDOW_STEP(active, previous, stamp, closing, bucket, bucket + duration, period % minutes == 0, duration)
+            if not step:
+                active, previous, totals = None, None, 0
+                continue
+            if step == 1:
+                active, totals = stamp, 0
+            totals += minutes * 100
+            previous = closing
+            if closing == bucket + duration:
+                completed.append((active, closing, totals))
+                active, previous, totals = None, None, 0
+        return completed
+
+    def test_clock_windows_match_on_1_3_5_15_minute_charts(self):
+        expected = [(i * 900000, (i + 1) * 900000, 1500) for i in range(4)]
+        for minutes in (1, 3, 5, 15):
+            self.assertEqual(self.windows(minutes), expected)
+
+    def test_partial_history_and_missing_candles_cannot_form_a_full_zone(self):
+        self.assertEqual(len(self.windows(1, start=7)), 3)
+        self.assertEqual([w[0] for w in self.windows(1, missing=(7,))], [900000, 1800000, 2700000])
+        self.assertEqual([w[0] for w in self.windows(1, missing=(14, 15))], [1800000, 2700000])
+
+    def test_selectable_periods_conserve_volume_on_compatible_charts(self):
+        for period in (1, 3, 5, 10, 15, 20, 30, 60, 120, 240):
+            duration = period * 60000
+            expected = [(i * duration, (i + 1) * duration, period * 100) for i in range(3)]
+            for chart in (1, 3, 5, 10, 15, 30, 60):
+                with self.subTest(period=period, chart=chart):
+                    actual = self.windows(chart, period=period, end=period * 3)
+                    self.assertEqual(actual, expected if period % chart == 0 else [])
+
+    def test_nondefault_period_rejects_gaps_partial_history_and_short_buckets(self):
+        self.assertEqual(self.windows(5, period=30, end=90, missing=(10,)), [(1800000, 3600000, 3000), (3600000, 5400000, 3000)])
+        self.assertEqual(self.windows(5, period=30, end=60, start=5), [(1800000, 3600000, 3000)])
+        self.assertEqual(WINDOW_STEP(None, None, 0, 60000, 0, 900000, True, 1800000), 0)
+
+    def test_straddling_unsupported_and_truncated_windows_rejected(self):
+        self.assertEqual(self.windows(2), [])
+        self.assertEqual(WINDOW_STEP(None, None, 0, 1800000, 0, 900000, True), 0)
+        self.assertEqual(WINDOW_STEP(None, None, 0, 60000, 0, 600000, True), 0)
+        self.assertEqual(WINDOW_STEP(None, None, 0, 60000, 0, 900000, False), 0)
+
+    def test_vwap_volume_weighting_zero_volume_and_session_reset(self):
+        pv, total, valid = VWAP_STEP(999, 99, False, 100, 10, True, True)
+        pv, total, valid = VWAP_STEP(pv, total, valid, 110, 30, False, False)
+        self.assertEqual(pv / total, 107.5)
+        self.assertTrue(valid)
+        self.assertEqual(VWAP_STEP(pv, total, valid, 500, 0, False, False), [pv, total, True])
+        self.assertEqual(VWAP_STEP(pv, total, valid, 200, 5, True, True), [1000, 5, True])
+
+    def test_missing_volume_and_partial_open_stay_invalid_until_reset(self):
+        for vol, reset, observed in ((None, False, True), (-1, False, True), (10, True, False)):
+            pv, total, valid = VWAP_STEP(1000, 10, True, 100, vol, reset, observed)
+            self.assertFalse(valid)
+            self.assertFalse(VWAP_STEP(pv, total, valid, 101, 10, False, False)[2])
+
+    def test_session_open_is_observed_across_a_no_quote_interval(self):
+        observed = OBSERVED_START(900000, 840000, 960000, False)
+        self.assertTrue(VWAP_STEP(0, 0, False, 100, 10, True, observed)[2])
+        self.assertFalse(VWAP_STEP(0, 0, False, 100, 10, True, OBSERVED_START(900000, None, 960000, True))[2])
+
+    def test_vwap_requires_price_and_one_hour_slope_alignment(self):
+        self.assertEqual(VWAP_BIAS(105, 100, 98, .2), 1)
+        self.assertEqual(VWAP_BIAS(95, 100, 102, .2), -1)
+        self.assertEqual(VWAP_BIAS(95, 100, 98, .2), 0)
+        self.assertEqual(VWAP_BIAS(105, 100, 100, .2), 0)
+        self.assertEqual(VWAP_BIAS(100, 100, 98, .2), 0)
+        self.assertEqual(VWAP_BIAS(105, 100, None, .2), 9)
+
+    def test_scenario_symmetry_and_two_of_three_rule(self):
+        self.assertEqual(TRADE_BIAS(1, 10, -2, 15, 8, 10, True, 5), 1)
+        self.assertEqual(TRADE_BIAS(-1, -10, 2, -15, -8, -10, True, 5), -1)
+        self.assertEqual(TRADE_BIAS(1, 4, 4, 15, 8, 10, True, 5), 2)
+
+    def test_combined_volume_latest_pressure_and_price_progress_must_agree(self):
+        # Two small positive windows cannot overrule one large negative window.
+        for values in ((10, -60, 10, -40, 10), (10, 10, -2, 8, 10), (10, 10, 10, 10, -1)):
+            self.assertEqual(TRADE_BIAS(1, *values, True, 5), 2)
+        self.assertEqual(TRADE_BIAS(0, 10, 10, 10, 10, 10, True, 5), 0)
+
+    def test_missing_zero_volume_and_nonconsecutive_context_never_qualify(self):
+        self.assertEqual(TRADE_BIAS(1, 10, None, 10, 10, 10, True, 5), 9)
+        self.assertEqual(TRADE_BIAS(1, 10, 10, 10, None, 10, True, 5), 9)
+        self.assertEqual(TRADE_BIAS(1, 10, 10, 10, 10, 10, False, 5), 9)
+        self.assertEqual(TRADE_BIAS(9, 10, 10, 10, 10, 10, True, 5), 9)
+
+    def test_production_freezes_badges_and_excludes_live_and_cross_session_zones(self):
+        engine = TEXT.split("draw_pressure_zones() =>", 1)[1].split("\nif showPressureZonesInput", 1)[0]
+        self.assertIn("if time_close == bucketEnd", engine)
+        self.assertIn("pressureVwapClose == time_close", engine)
+        self.assertIn("first.knownAt == middle.started and middle.knownAt == latest.started", engine)
+        self.assertIn("middle.sessionId == latest.sessionId", engine)
+        self.assertIn("time < latest.knownAt + pressureZoneMs", engine)
+        self.assertIn("math.max(3, pressureZoneLimitInput)", engine)
+        self.assertNotIn("label.set_text(zone.tag", engine)
+        self.assertIn('int pressureZoneLimitInput = input.int(5, "Visible delta zones"', TEXT)
+        for old_row in ('"Zone response"', '"Next observation"', '"ICT · closed"'):
+            self.assertNotIn(old_row, TEXT)
+
+
+class PressureZoneDivergenceTests(unittest.TestCase):
+    def test_opposing_price_and_delta_report_price_direction(self):
+        self.assertEqual(ZONE_DIVERGENCE(27, -8), -1)
+        self.assertEqual(ZONE_DIVERGENCE(-27, 8), 1)
+        self.assertEqual(ZONE_DIVERGENCE(0.01, -0.01), -1)
+        self.assertEqual(ZONE_DIVERGENCE(-0.01, 0.01), 1)
+
+    def test_alignment_flat_price_and_zero_delta_do_not_diverge(self):
+        for delta, move in ((27, 8), (-27, -8), (0, 8), (0, -8), (27, 0), (-27, 0), (0, 0)):
+            with self.subTest(delta=delta, move=move):
+                self.assertEqual(ZONE_DIVERGENCE(delta, move), 0)
+
+    def test_missing_data_never_fabricates_divergence(self):
+        for delta, move in ((None, 8), (27, None), (None, None), (float("nan"), -8)):
+            self.assertEqual(ZONE_DIVERGENCE(delta, move), 0)
+
+    def test_label_preserves_delta_without_divergence_words(self):
+        render = load_function(one_helper("pressure_zone_label"), {
+            "format_percent": lambda value: f"{value:+.1f}%"})
+        for percent, delta, move, expected in ((3.4, 27, -8, "Δ +3.4%"),
+                                               (-3.4, -27, 8, "Δ -3.4%"),
+                                               (3.4, 27, 8, "Δ +3.4%"),
+                                               (None, None, -8, "Δ N/A")):
+            self.assertEqual(render(SimpleNamespace(percent=percent, delta=delta, move=move)), expected)
+
+    def test_badge_colour_uses_divergence_not_delta_sign(self):
+        colour = load_function(one_helper("pressure_zone_label_color"), {
+            "pressure_zone_divergence": ZONE_DIVERGENCE,
+            "color": SimpleNamespace(green="green", red="red"), "pressureZoneTextColorInput": "default"})
+        for delta, move, expected in ((27, -8, "red"), (-27, 8, "green"), (27, 8, "default"), (-27, -8, "default"), (0, 8, "default"), (27, 0, "default"), (None, 8, "default")):
+            self.assertEqual(colour(delta, move), expected)
+
+
+class ConfirmedDirectionalBiasTests(unittest.TestCase):
+    def test_same_timeframe_switches_only_at_confirmed_close(self):
+        # Execute the actual selection block with scalar stand-ins for series values.
+        block = TEXT.split('if sameBiasTimeframe and barstate.isconfirmed\n', 1)[1].split('bool directionalBiasSupported', 1)[0]
+        block = block.replace('chartBiasEma[biasSlopeLookbackInput]', 'chartEarlierEma')
+        fn = load_function('select_bias(bool sameBiasTimeframe, bool confirmed, float biasClose, float biasEma, float biasEarlierEma, int biasClosedAt, float close, float chartBiasEma, float chartEarlierEma, int time_close) =>\n    if sameBiasTimeframe and confirmed\n' + ''.join('    ' + line + '\n' for line in block.splitlines()) + '    directional_bias(biasClose, biasEma, biasEarlierEma)', {'directional_bias': load_function(one_helper('directional_bias'))})
+        # Previously SHORT. The just-closed bar crosses above and makes bias LONG.
+        args = [99, 100, 101, 1, 102, 101, 100, 2]
+        self.assertEqual(fn(True, True, *args), 1)
+        self.assertEqual(fn(True, False, *args), -1)
+        self.assertEqual(fn(False, True, *args), -1)
+        # Symmetric new SHORT; a still-falling EMA after a bullish cross is neutral.
+        self.assertEqual(fn(True, True, 101, 100, 99, 1, 98, 99, 100, 2), -1)
+        self.assertEqual(fn(True, True, 99, 100, 101, 1, 102, 101, 102, 2), 0)
+        self.assertIn('sameBiasTimeframe = chart.is_standard and chartSeconds == timeframe.in_seconds(biasTimeframeInput)', TEXT)
+
+    def test_strict_alignment_and_unavailable_history(self):
+        direction = load_function(one_helper("directional_bias"))
+        for close, ema, earlier, expected in ((105, 100, 99, 1), (95, 100, 101, -1),
+                                              (95, 100, 99, 0), (105, 100, 101, 0),
+                                              (100, 100, 99, 0), (105, 100, 100, 0),
+                                              (None, 100, 99, 9), (105, None, 99, 9),
+                                              (105, 100, None, 9)):
+            self.assertEqual(direction(close, ema, earlier), expected)
+
+    def test_configurable_offsets_are_inside_bias_request_not_chart_history(self):
+        request = next(line for line in TEXT.splitlines() if line.startswith("[biasClose,"))
+        self.assertIn('biasTimeframeInput, [close[1], ta.ema(close, biasEmaLengthInput)[1], ta.ema(close, biasEmaLengthInput)[1 + biasSlopeLookbackInput], time_close[1]]', request)
+        self.assertIn("lookahead = barmerge.lookahead_on", request)
+        self.assertIn("chartSeconds <= timeframe.in_seconds(biasTimeframeInput)", TEXT)
+
+
+class PressureZoneCvdTests(unittest.TestCase):
+    def test_cvd_preserves_negative_change_above_zero(self):
+        self.assertEqual(ZONE_CVD_STEP(130, -119, True), 11)
+        self.assertEqual(ZONE_CVD_STEP(11, 0, True), 11)
+
+    def test_cvd_gap_stays_unavailable_until_explicit_reset(self):
+        missing = ZONE_CVD_STEP(130, None, True)
+        self.assertIsNone(missing)
+        self.assertIsNone(ZONE_CVD_STEP(missing, 25, True))
+        self.assertIsNone(ZONE_CVD_STEP(0, 25, False))
+        self.assertEqual(ZONE_CVD_STEP(0, 25, True), 25)
+
+
+class ImbalanceDisplayTests(unittest.TestCase):
+    def nearby(self, side=1, bottom=101, top=105, prior_side=1, prior_bottom=100, prior_top=104, age=1, window=10, gap=0):
+        return IMBALANCE_NEARBY(side, bottom, top, prior_side, prior_bottom, prior_top, age, window, gap)
+
+    def state(self, state=0, side=1, bar=11, high=108, low=105, close=106, reset=False, active=True, expiry=60):
+        return IMBALANCE_LIFECYCLE(state, side, 100, 104, 10, bar, high, low, close, reset, active, expiry)
+
+    def test_same_side_overlap_and_adjacent_band_suppression(self):
+        self.assertTrue(self.nearby())
+        self.assertTrue(self.nearby(bottom=104.25, top=108, gap=0.25))
+        self.assertFalse(self.nearby(bottom=104.26, top=108, gap=0.25))
+
+    def test_opposing_stacks_never_grouped(self):
+        self.assertFalse(self.nearby(prior_side=-1))
+        self.assertFalse(self.nearby(side=-1))
+        self.assertTrue(self.nearby(side=-1, prior_side=-1))
+
+    def test_repeat_window_boundary_and_future_reference(self):
+        self.assertTrue(self.nearby(age=10))
+        self.assertFalse(self.nearby(age=11))
+        self.assertFalse(self.nearby(age=-1))
+
+    def test_separated_and_invalid_price_bands_remain_distinct(self):
+        self.assertFalse(self.nearby(bottom=120, top=124, gap=1))
+        self.assertFalse(self.nearby(bottom=105, top=105))
+        self.assertFalse(self.nearby(bottom=106, top=105))
+
+    def test_proximity_symmetric_under_band_order(self):
+        for bottom in range(95, 110):
+            self.assertEqual(self.nearby(bottom=bottom, top=bottom+3, gap=0.5),
+                             self.nearby(bottom=100, top=104, prior_bottom=bottom, prior_top=bottom+3, gap=0.5))
+
+    def test_creation_bar_not_tested_then_later_touch(self):
+        self.assertEqual(self.state(bar=10, high=104, low=100, close=102), 0)
+        self.assertEqual(self.state(low=104), 1)
+        self.assertEqual(self.state(), 0)
+
+    def test_close_breach_invalidates_both_directions(self):
+        self.assertEqual(self.state(low=99, close=99), 2)
+        self.assertEqual(self.state(side=-1, close=105), 2)
+        self.assertEqual(self.state(low=99, close=101), 1)
+
+    def test_terminal_states_do_not_revive(self):
+        for state in [2, 3]:
+            self.assertEqual(self.state(state=state, low=100, close=102), state)
+
+    def test_session_and_age_expiry(self):
+        self.assertEqual(self.state(reset=True), 3)
+        self.assertEqual(self.state(active=False), 3)
+        self.assertEqual(self.state(bar=70), 0)
+        self.assertEqual(self.state(bar=71), 3)
+
+    def test_display_eviction_preserves_analytical_zone(self):
+        deleted = []
+        retain = load_function(one_helper('retain_imbalance_drawing'), {
+            'box': SimpleNamespace(delete=lambda obj: deleted.append(obj)),
+            'label': SimpleNamespace(delete=lambda obj: deleted.append(obj))})
+        raw = [SimpleNamespace(direction=1, born=i, bottom=100, top=104, state=0, drawing=f'b{i}', tag=f'l{i}') for i in range(6)]
+        drawings = PineArray()
+        for zone in raw:
+            retain(zone, drawings, 4)
+        self.assertEqual(len(drawings), 4)
+        self.assertEqual(deleted, ['b0', 'l0', 'b1', 'l1'])
+        for zone in raw:
+            self.assertEqual((zone.direction, zone.bottom, zone.top, zone.state), (1, 100, 104, 0))
+        self.assertIsNone(raw[0].drawing)
+        self.assertEqual(drawings[0].born, 2)
+
+    def test_display_only_deduplication_wiring(self):
+        self.assertIn('var array<FlowZone> displayedFlowZones', TEXT)
+        self.assertIn('and (not cleanDisplay or sufficientParticipation)', TEXT)
+        self.assertIn('                flowZones.push(zone)', TEXT)
+        self.assertNotIn('nearby.bottom :=', TEXT)
+        self.assertNotIn('nearby.top :=', TEXT)
+        self.assertNotIn('nearby.born :=', TEXT)
+        self.assertNotIn('nearby.state := 0', TEXT)
 
 
 ADD_LIQUIDITY = load_function(one_helper("add_liquidity"), {
@@ -377,7 +824,9 @@ class LiquidityTests(unittest.TestCase):
         self.assertIn('input.string("Context only", "Daily open role"', TEXT)
         self.assertIn('combinedLiquidity and liqDailyOpenInput == "Reclaim trigger" and openingObserved', TEXT)
         self.assertIn('time_close[1] <= liquidityDay', TEXT)
-        self.assertIn('workflow_row(ictPanel, 13, "Daily open"', TEXT)
+        row_names = re.search(r'array<string> rowNames = str.split\("([^"]+)"', TEXT).group(1).split("|")
+        self.assertEqual(row_names[12], "Daily open")
+        self.assertIn('rowStates.push(workflowDailyState)\n        rowReasons.push(workflowDailyReason)', TEXT)
 
     def test_session_ranges_require_observed_aligned_completion(self):
         self.assertIn('session.complete := observed_session_start(anchorTime, time[1], time, barstate.isfirst)', TEXT)
@@ -419,13 +868,18 @@ class WorkflowTests(unittest.TestCase):
 
     def test_old_results_do_not_replace_current_workflow(self):
         self.assertIn('workflowCandidate := ict.direction != 0 and (ict.active or ict.updated == bar_index)', TEXT)
-        self.assertIn('"Last result", "History"', TEXT)
+        row_names = re.search(r'array<string> rowNames = str.split\("([^"]+)"', TEXT).group(1).split("|")
+        self.assertEqual(row_names[11], "Last result")
+        self.assertIn('rowStates.push("History")\n        rowReasons.push(lastResult)', TEXT)
         self.assertIn('if enableIctInput and barstate.isconfirmed\n    workflowBar', TEXT)
         self.assertIn('ict.locationReason := localLocation ?', TEXT)
         self.assertIn('ict.targetReason := ictTargetInput ==', TEXT)
 
 
 class PineMap(dict):
+    def keys(self):
+        return PineArray(super().keys())
+
     def contains(self, key):
         return key in self
 
@@ -434,6 +888,136 @@ class PineMap(dict):
 
     def put(self, key, value):
         self[key] = value
+
+
+
+def complete_helper(name):
+    start = TEXT.index(name + "(")
+    match = re.search(r"\n(?=[A-Za-z_/])", TEXT[start:])
+    return TEXT[start:start + match.start()].strip()
+
+
+PROFILE_STATS = load_function(complete_helper("profile_stats"), {"order": SimpleNamespace(ascending=1)})
+FIXED_PUBLISH = load_function(complete_helper("fixed_publish"), {"profile_stats": PROFILE_STATS})
+FIXED_INGEST = load_function(complete_helper("fixed_ingest"), {"profile_add_range": PROFILE_RANGE, "fixed_publish": FIXED_PUBLISH})
+
+
+def fixed_state():
+    values = {}
+    fields = TEXT.split("type FixedProfile\n", 1)[1].split("\n\n", 1)[0]
+    for line in fields.splitlines():
+        _, name, _, default = line.strip().split()
+        values[name] = eval(Expression.translate(default))
+    return SimpleNamespace(**values)
+
+
+class FixedMinuteProfileTests(unittest.TestCase):
+    def feed(self, state, buys, sells, minute, sid=0, inside=True, pid=None, end=1440, volume=100, price=100, reset="Session only", ib=60):
+        stamp = minute * 60000
+        return FIXED_INGEST(state, buys, sells, stamp, stamp + 60000, price, price + 2, price - 1, price + 1, volume, sid * 60000, (sid if pid is None else pid) * 60000, inside, end * 60000, 1., 70., ib, reset)
+
+    def test_same_closed_minutes_grouped_into_1_5_15_60_match(self):
+        results = []
+        for grouping in (1, 5, 15, 60):
+            state, buys, sells = fixed_state(), PineMap(), PineMap()
+            for group in range(-60, 3000, grouping):
+                for minute in range(group, min(group + grouping, 3000)):
+                    sid = minute // 1440 * 1440
+                    self.feed(state, buys, sells, minute, sid=sid, end=sid + 1440, price=100 + (minute % 97) * .25, volume=1 + minute % 31)
+            results.append((vars(state), dict(buys), dict(sells), PROFILE_STATS(buys, sells, 1., 70.)))
+        for actual in results[1:]:
+            self.assertEqual(actual, results[0])
+        self.assertTrue(results[0][0]["priorComplete"])
+
+    def test_hand_calculated_single_price_and_volume_weighted_mean(self):
+        buys, sells = PineMap(), PineMap()
+        PROFILE_RANGE(buys, sells, 100., 100., 1., 60., 0.)
+        PROFILE_RANGE(buys, sells, 101., 101., 1., 0., 40.)
+        poc, vah, val, total, maximum, mean = PROFILE_STATS(buys, sells, 1., 70.)
+        self.assertEqual((poc, vah, val, total, maximum), (100., 101.5, 99.5, 100., 60.))
+        self.assertAlmostEqual(mean, 100.4)
+
+    def test_first_partial_session_does_not_become_usable(self):
+        state, buys, sells = fixed_state(), PineMap(), PineMap()
+        self.feed(state, buys, sells, 50, end=60)
+        self.feed(state, buys, sells, 59, end=60)
+        self.assertFalse(state.priorComplete)
+        self.assertFalse(state.referenceComplete)
+
+    def test_non_aligned_session_start_inside_chart_bar(self):
+        state, buys, sells = fixed_state(), PineMap(), PineMap()
+        for minute in range(0, 10):
+            self.feed(state, buys, sells, minute, sid=2, inside=2 <= minute < 7, end=7)
+        self.assertTrue(state.priorComplete)
+        self.assertEqual(state.priorSamples, 5)
+        self.assertAlmostEqual(state.priorVolume, 500)
+
+    def test_duplicate_source_minute_never_adds_volume_twice(self):
+        state, buys, sells = fixed_state(), PineMap(), PineMap()
+        self.feed(state, buys, sells, -1, inside=False)
+        self.feed(state, buys, sells, 0)
+        before = (vars(state).copy(), dict(buys), dict(sells))
+        self.feed(state, buys, sells, 0)
+        self.assertEqual(before, (vars(state), dict(buys), dict(sells)))
+
+    def test_realtime_rollback_replay_does_not_double_count(self):
+        from copy import deepcopy
+        state, buys, sells = fixed_state(), PineMap(), PineMap()
+        self.feed(state, buys, sells, -1, inside=False)
+        committed = deepcopy((state, buys, sells))
+        for tick in range(1, 6):
+            state, buys, sells = deepcopy(committed)
+            for minute in range(tick):
+                self.feed(state, buys, sells, minute)
+            self.assertAlmostEqual(sum(buys.values()) + sum(sells.values()), tick * 100)
+
+    def test_prior_snapshot_does_not_drift_with_next_session(self):
+        state, buys, sells = fixed_state(), PineMap(), PineMap()
+        self.feed(state, buys, sells, -1, inside=False)
+        for minute in range(60):
+            self.feed(state, buys, sells, minute, end=60)
+        snapshot = (state.priorPoc, state.priorVah, state.priorVal, state.priorVolume)
+        for minute in range(1440, 1470):
+            self.feed(state, buys, sells, minute, sid=1440, end=1500, price=250)
+        self.assertEqual(snapshot, (state.priorPoc, state.priorVah, state.priorVal, state.priorVolume))
+
+    def test_missing_volume_invalidates_profile_and_vwap(self):
+        state, buys, sells = fixed_state(), PineMap(), PineMap()
+        self.feed(state, buys, sells, -1, inside=False)
+        self.feed(state, buys, sells, 0, end=3)
+        self.feed(state, buys, sells, 1, end=3, volume=None)
+        self.feed(state, buys, sells, 2, end=3)
+        self.assertFalse(state.priorComplete)
+        self.assertFalse(state.referenceComplete)
+
+    def test_zero_volume_is_not_missing_and_ib_freezes(self):
+        state, buys, sells = fixed_state(), PineMap(), PineMap()
+        self.feed(state, buys, sells, -1, inside=False)
+        self.feed(state, buys, sells, 0, volume=0, ib=2)
+        self.assertFalse(state.ibReady)
+        self.feed(state, buys, sells, 1, price=101, ib=2)
+        self.assertTrue(state.ibReady)
+        self.feed(state, buys, sells, 2, price=200, ib=2)
+        self.assertEqual((state.ibHigh, state.ibLow), (103, 99))
+        self.assertAlmostEqual(state.pv / state.v, (101 + 200) / 2 + 2 / 3)
+
+    def test_calendar_daily_does_not_finalize_overnight_at_session_end(self):
+        state, buys, sells = fixed_state(), PineMap(), PineMap()
+        self.feed(state, buys, sells, -1, inside=False, reset="Daily")
+        self.feed(state, buys, sells, 60, sid=-360, pid=0, end=120, reset="Daily")
+        self.feed(state, buys, sells, 119, sid=-360, pid=0, end=120, reset="Daily")
+        self.assertFalse(state.published)
+        self.feed(state, buys, sells, 1080, sid=1080, pid=0, end=1560, reset="Daily")
+        self.feed(state, buys, sells, 1440, sid=1080, pid=1440, end=1560, reset="Daily")
+        self.assertEqual(state.priorSamples, 3)
+        self.assertAlmostEqual(state.priorVolume, 300)
+
+    def test_fixed_grid_and_label_controls_are_independent(self):
+        self.assertIn('sessionProfilePriceStep := fixedProfileTicksInput * syminfo.mintick', TEXT)
+        self.assertIn('ticker.standard(syminfo.tickerid), "1", fixed_minute_source', TEXT)
+        self.assertIn('minuteCloses.get(minuteIndex) <= timenow', TEXT)
+        self.assertIn('if direction > 0 ? showBuyImbalanceLabelsInput : showSellImbalanceLabelsInput', TEXT)
+        self.assertNotIn('showBuyImbalanceLabelsInput and', TEXT)
 
 
 def candidate(direction=1, **changes):
@@ -655,10 +1239,129 @@ class ProfileAndSessionTests(unittest.TestCase):
             self.assertEqual(a, datetime(2026, month, day - 1, 18, tzinfo=tz))
 
 
+class PressureHorizonTests(unittest.TestCase):
+    """Execute the production accumulation block on consecutive synthetic bars."""
+    @staticmethod
+    def runner():
+        block = TEXT.split("bool newPressureSession = sessionEntry", 1)[1].split("bool hasDailyPressure = dailyTotalVolume > 0", 1)[0]
+        block = "bool newPressureSession = sessionEntry" + block
+        declarations = re.findall(r"^var (?:bool|int|float) (\w+) = (.+)$", block, re.M)
+        state = {name: eval(Expression.translate(value), {"None": None}) for name, value in declarations}
+        block = re.sub(r"^var (?:bool|int|float) .+\n", "", block, flags=re.M)
+        block = block.replace("time[1]", "previousTime").replace("barstate.isfirst", "firstBar")
+        initial = "\n".join("    " + name + " = previous." + name for name in state)
+        body = "\n".join("    " + line for line in block.strip().splitlines())
+        result = "    [" + ", ".join(state) + "]"
+        helper = "pressure_step(previous) =>\n" + initial + "\n" + body + "\n" + result
+        def midnight(at, zone):
+            dt = datetime.fromtimestamp(at / 1000, ZoneInfo(zone))
+            return int(dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
+        fn = load_function(helper, {"observed_session_start": OBSERVED_START, "calendar_midnight": midnight, "nz": lambda x, default=0: default if x is None else x})
+        previous_time = None
+        def step(at, anchor, active=True, entry=False, buy=60., sell=40., ready=True, zone="Etc/UTC"):
+            nonlocal previous_time
+            ts = int(at.timestamp() * 1000)
+            fn.__globals__.update(time=ts, previousTime=previous_time, firstBar=previous_time is None,
+                                  profileTimezone=zone, sessionEntry=entry, configuredSessionId=int(anchor.timestamp() * 1000),
+                                  profileActive=active, hasOrderFlowData=ready, buyVolume=buy, sellVolume=sell,
+                                  totalVolume=buy+sell, volumeDelta=buy-sell, volume=buy+sell, useFallback=False)
+            values = fn(SimpleNamespace(**state))
+            state.update(zip(state, values))
+            previous_time = ts
+            return SimpleNamespace(**state)
+        return step
+
+    @staticmethod
+    def t(day, hour=0, minute=0):
+        return datetime(2026, 11, day, hour, minute, tzinfo=ZoneInfo("Etc/UTC"))
+
+    def test_midnight_session_and_calendar_day_should_match(self):
+        step = self.runner()
+        for day in [9, 10]:
+            for hour in [0, 8, 16, 23]:
+                s = step(self.t(day, hour), self.t(day), entry=hour == 0)
+                self.assertEqual(s.sessionBuyVolume, s.dailyBuyVolume)
+                self.assertEqual(s.sessionCvd, s.dailyCvd)
+                self.assertEqual(s.sessionPressureBars, s.dailyPressureBars)
+
+    def test_custom_session_excludes_outside_volume(self):
+        step = self.runner()
+        step(self.t(10, 8), self.t(10, 9), active=False)
+        s = step(self.t(10, 9), self.t(10, 9), entry=True)
+        self.assertEqual(s.sessionTotalVolume, 100.)
+        self.assertEqual(s.dailyTotalVolume, 200.)
+        s = step(self.t(10, 18), self.t(10, 9), active=False)
+        self.assertEqual(s.sessionTotalVolume, 100.)
+        self.assertEqual(s.dailyTotalVolume, 300.)
+
+    def test_overnight_midnight_resets_day_only(self):
+        step = self.runner()
+        step(self.t(9, 18), self.t(9, 18), entry=True)
+        step(self.t(9, 23), self.t(9, 18))
+        s = step(self.t(10), self.t(9, 18))
+        self.assertEqual(s.sessionTotalVolume, 300.)
+        self.assertEqual(s.dailyTotalVolume, 100.)
+        self.assertEqual(s.previousDayTotalVolume, 200.)
+
+    def test_new_session_resets_session_only(self):
+        step = self.runner()
+        step(self.t(10, 8), self.t(9, 9), active=False)
+        s = step(self.t(10, 9), self.t(10, 9), entry=True)
+        self.assertEqual(s.dailyPressureBars, 2)
+        self.assertEqual(s.sessionPressureBars, 1)
+
+    def test_missing_bar_is_not_zero_volume(self):
+        step = self.runner()
+        step(self.t(10), self.t(10), entry=True)
+        s = step(self.t(10, 1), self.t(10), ready=False)
+        self.assertEqual(s.dailyTotalVolume, 100.)
+        self.assertEqual(s.dailyMissingDataBars, 1)
+        self.assertEqual(s.sessionMissingDataBars, 1)
+
+    def test_empty_day_does_not_reuse_older_prior_totals(self):
+        step = self.runner()
+        step(self.t(8), self.t(8), entry=True)
+        step(self.t(9), self.t(9), entry=True, ready=False)
+        s = step(self.t(10), self.t(10), entry=True)
+        self.assertIsNone(s.previousDayTotalVolume)
+        self.assertIsNone(s.previousDayDelta)
+        self.assertEqual(s.previousDayMissingDataBars, 1)
+
+    def test_partial_first_day_is_labelled_partial(self):
+        step = self.runner()
+        s = step(self.t(9, 8), self.t(9), entry=True)
+        self.assertFalse(s.dayOpeningObserved)
+        self.assertFalse(s.sessionOpeningObserved)
+        s = step(self.t(10), self.t(10), entry=True)
+        self.assertTrue(s.dayOpeningObserved)
+        self.assertFalse(s.previousDayOpeningObserved)
+
+    def test_duplicate_row_requires_same_boundaries_not_equal_numbers(self):
+        same = load_function(one_helper("same_pressure_window"), {"str": SimpleNamespace(substring=lambda s,a,b:s[a:b])})
+        self.assertTrue(same("0000-0000", 100, 100))
+        self.assertFalse(same("0900-1700", 100, 100))
+        self.assertFalse(same("1800-1800", 100, 100))
+        self.assertFalse(same("0000-0000", 100, 200))
+        self.assertFalse(same("0000-0000", None, 100))
+
+    def test_calendar_midnight_handles_dst_and_year_boundaries(self):
+        def timestamp(zone, y, m, d, h, minute):
+            return int(datetime(y,m,d,h,minute,tzinfo=ZoneInfo(zone)).timestamp()*1000)
+        fn = load_function(one_helper("calendar_midnight"), dict(timestamp=timestamp,
+            year=lambda t,z:datetime.fromtimestamp(t/1000,ZoneInfo(z)).year,
+            month=lambda t,z:datetime.fromtimestamp(t/1000,ZoneInfo(z)).month,
+            dayofmonth=lambda t,z:datetime.fromtimestamp(t/1000,ZoneInfo(z)).day))
+        for z in ["Europe/Bucharest", "America/New_York", "Etc/UTC"]:
+            for dt in [datetime(2026,3,29,12), datetime(2026,10,25,12), datetime(2027,1,1,12)]:
+                local = dt.replace(tzinfo=ZoneInfo(z))
+                self.assertEqual(fn(int(local.timestamp()*1000),z), int(local.replace(hour=0).timestamp()*1000))
+
+
 class SourceContractTests(unittest.TestCase):
-    def test_single_native_request_and_no_extra_plot_budget(self):
+    def test_single_native_request_and_expected_plot_budget(self):
         self.assertEqual(TEXT.count("request.footprint("), 1)
-        self.assertEqual(len(re.findall(r"^plot\(", TEXT, re.M)), 12)
+        # Existing plots plus the four completed-zone Option B bridge exports.
+        self.assertEqual(len(re.findall(r"^plot\(", TEXT, re.M)), 20)
         self.assertEqual(len(re.findall(r"^alertcondition\(", TEXT, re.M)), 14)
 
     def test_no_current_sample_in_participation_baselines(self):
@@ -670,7 +1373,12 @@ class SourceContractTests(unittest.TestCase):
         self.assertIn("bullBreakBar <= bar_index - 1", TEXT)
         self.assertIn("bar_index > bullSweepBar", TEXT)
         self.assertIn("if enableIctInput and barstate.isconfirmed", TEXT)
-        self.assertNotIn("lookahead_on", TEXT)
+        # Only the fully offset directional display request may use lookahead_on.
+        # Unoffset ICT/profile requests must retain their existing timing.
+        requests = [line for line in TEXT.splitlines() if "request.security(" in line and "lookahead_on" in line]
+        self.assertEqual(len(requests), 1)
+        self.assertTrue(requests[0].startswith("[biasClose,"))
+        self.assertIn('[close[1], ta.ema(close, biasEmaLengthInput)[1], ta.ema(close, biasEmaLengthInput)[1 + biasSlopeLookbackInput], time_close[1]]', requests[0])
 
     def test_bounded_objects_and_history(self):
         self.assertIn("while flowZones.size() > zoneLimitEffective", TEXT)
@@ -763,7 +1471,7 @@ def write_harness(path):
         ("11, 106, 108, 105, 107, 106, 30, true, true, true", 'c.state == "EXPIRED"', "session reset without outside bars"),
         ("23, 106, 108, 105, 107, 106, 30, false, true, true", 'c.state == "EXPIRED"', "expiry from FVG confirmation"),
     ]
-    out = ['//@version=6', 'indicator("QA · Volume Profile ICT Lifecycle", overlay=true)', types, one_helper("liquidity_event"), one_helper("equal_pool_valid"), one_helper("local_location_ok"), HELPER,
+    out = ['//@version=6', 'indicator("QA · Volume Profile ICT Lifecycle", overlay=true)', types, one_helper("liquidity_event"), one_helper("equal_pool_valid"), one_helper("local_location_ok"), one_helper("classified_flow_valid"), one_helper("pressure_grade"), one_helper("pressure_transparency"), one_helper("candle_overlay_enabled"), one_helper("imbalance_nearby"), one_helper("imbalance_lifecycle"), one_helper("phase_evidence"), one_helper("phase_end"), HELPER,
            'fresh_candidate() =>', '    IctCandidate c = IctCandidate.new()',
            '    c.direction := 1', '    c.born := 10', '    c.active := true',
            '    c.state := "CONDITIONS MET"', '    c.bottom := 100', '    c.top := 104',
@@ -791,9 +1499,34 @@ def write_harness(path):
             '    if not local_location_ok(1, 102, 98, 110) or local_location_ok(1, 105, 98, 110)',
             '        runtime.error("FAIL: local long discount")', '    passed += 1',
             '    if not local_location_ok(-1, 106, 110, 98) or local_location_ok(-1, 103, 110, 98)',
-            '        runtime.error("FAIL: local short premium")', '    passed += 1',
+            '        runtime.error("FAIL: local short premium")', '    passed += 1']
+    display_checks = [
+        ('not candle_overlay_enabled(true, "Original layout") and candle_overlay_enabled(true, "Pressure body")', 'original layout disables candle overlay'),
+        ('pressure_transparency(1, 0, 10, 35, 55) == 35 and pressure_transparency(-3, 0, 10, 35, 55) == 0', 'editable opacity by grade'),
+        ('imbalance_nearby(1, 101, 105, 1, 100, 104, 1, 10, 0)', 'nearby same-side repeat'),
+        ('not imbalance_nearby(1, 101, 105, -1, 100, 104, 1, 10, 0)', 'opposing stack preserved'),
+        ('not imbalance_nearby(1, 120, 124, 1, 100, 104, 1, 10, 1)', 'distinct price stack preserved'),
+        ('not imbalance_nearby(1, 101, 105, 1, 100, 104, 11, 10, 0)', 'repeat age boundary'),
+        ('imbalance_lifecycle(0, 1, 100, 104, 10, 10, 104, 100, 102, false, true, 60) == 0 and imbalance_lifecycle(0, 1, 100, 104, 10, 11, 104, 100, 102, false, true, 60) == 1', 'imbalance no creation-bar test'),
+        ('imbalance_lifecycle(0, 1, 100, 104, 10, 11, 104, 99, 99, false, true, 60) == 2 and imbalance_lifecycle(0, 1, 100, 104, 10, 71, 108, 105, 106, false, true, 60) == 3', 'imbalance invalidation and expiry'),
+        ('classified_flow_valid(80, 20, 100, 60) and not classified_flow_valid(80, 20, 100, -60)', 'flow totals and delta sign'),
+        ('not classified_flow_valid(0, 0, 0, 0) and not classified_flow_valid(na, 20, 100, 60)', 'missing and zero volume'),
+        ('pressure_grade(60, true, true, 2, 1.6, 5, 15, 45) == 3 and pressure_grade(-60, true, true, 2, 1.6, 5, 15, 45) == -3', 'pressure hue symmetry'),
+        ('pressure_grade(60, false, true, 2, 1.6, 5, 15, 45) == 0 and pressure_grade(60, true, false, 2, 1.6, 5, 15, 45) == 0', 'fallback and open candle are neutral'),
+        ('pressure_grade(60, true, true, 1, 1.6, 5, 15, 45) == 1 and pressure_grade(60, true, true, na, 1.6, 5, 15, 45) == 1', 'participation required for strong colour'),
+        ('pressure_grade(0, true, true, 2, 1.6, 0, 15, 45) == 0', 'zero delta never sells'),
+        ('phase_evidence(true, 2.5, 0.2, 1.2, 2, 0, 0.6, 3, 0.3, 2) == 1', 'possible accumulation'),
+        ('phase_evidence(true, 2.5, 0.2, 1.2, 0, 2, 0.4, 3, 0.3, 2) == -1', 'possible distribution'),
+        ('phase_evidence(true, 2.5, 0.2, 1.2, 2, 2, 0.6, 3, 0.3, 2) == 0', 'opposing absorption is ambiguous'),
+        ('phase_evidence(false, 2.5, 0.2, 1.2, 2, 0, 0.6, 3, 0.3, 2) == 0', 'missing phase coverage'),
+        ('phase_end(true, false, 10, 60, 110, 100, 110) == 0 and phase_end(true, false, 10, 60, 111, 100, 110) == 1', 'close beyond frozen range'),
+        ('phase_end(false, false, 10, 60, 111, 100, 110) == 4 and phase_end(true, true, 10, 60, 111, 100, 110) == 3', 'gap never manufactures breakout'),
+    ]
+    for assertion, description in display_checks:
+        out += [f'    if not ({assertion})', f'        runtime.error("FAIL: {description}")', '    passed += 1']
+    out += [
             'var table result = table.new(position.top_right, 1, 1)', 
-            'if barstate.islast', '    table.cell(result, 0, 0, "PASS · " + str.tostring(passed) + " lifecycle / liquidity checks", bgcolor=color.green, text_color=color.white)']
+            'if barstate.islast', '    table.cell(result, 0, 0, "PASS · " + str.tostring(passed) + " lifecycle / liquidity / pressure / phase checks", bgcolor=color.green, text_color=color.white)']
     path.write_text("\n".join(out) + "\n")
     print(f"Generated {path.name}; not executed in TradingView.")
 

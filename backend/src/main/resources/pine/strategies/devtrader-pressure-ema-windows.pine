@@ -1,0 +1,296 @@
+// This Pine Script® code is subject to the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+//@version=6
+strategy("Devtrader · Pressure EMA Windows", shorttitle="Pressure EMA", overlay=true, pyramiding=0,
+     initial_capital=10000, currency=currency.USD, default_qty_type=strategy.fixed, default_qty_value=1,
+     commission_type=strategy.commission.percent, commission_value=0, slippage=0,
+     margin_long=5, margin_short=5, calc_on_every_tick=false, calc_on_order_fills=true,
+     process_orders_on_close=false, use_bar_magnifier=true,
+     max_boxes_count=500, max_lines_count=250, max_labels_count=250)
+
+// Link BOTH exports from the SAME devtrader-volume-profile.pine instance.
+// Pressure and bias are never reconstructed from candle price direction.
+// Pressure + allowed bias must qualify on the price/EMA crossover candle itself.
+// Confirm at close -> market entry next open -> target from actual filled price.
+// Stop freezes at signal EMA +/- percentage; it does not trail with the EMA.
+// Size targets 1% of Properties initial capital, NOT fluctuating equity.
+// Sizing uses the signal close: next-open gaps, costs and slippage can change loss.
+// Fill callbacks ONLY manage trades. They never inspect current-bar signals.
+// Keep the strategy calculation/fill Properties above unchanged.
+
+const string GROUP_LINK = "1 · Volume indicator connection"
+const string GROUP_TIME = "2 · Allowed entry periods"
+const string GROUP_TRADE = "3 · Entry and risk / reward"
+const string GROUP_VIEW = "4 · Chart drawings"
+
+float pressureSourceInput = input.source(close, "Pressure grade source", group=GROUP_LINK,
+     tooltip="Choose Devtrader · Order Flow → Pressure strategy grade. Codes: +/-1 weak, +/-2 directional, +/-3 strong; 0 neutral. Missing native data exports na.")
+float biasSourceInput = input.source(close, "Directional bias source", group=GROUP_LINK,
+     tooltip="Choose Pressure strategy bias from the SAME volume indicator. Set its Bias timeframe to 1 minute and Bias EMA length to 50 for the original setup. The indicator controls the bias, including its confirmed-candle timing.")
+bool linkedInput = input.bool(false, "Enable linked signals", group=GROUP_LINK,
+     tooltip="Enable after connecting both sources. Keep both scripts on the same standard intraday chart. Default price sources are not valid connections.")
+string pressureInput = input.string("Any coloured pressure", "Minimum candle pressure", options=["Any coloured pressure", "Directional or strong", "Strong only"], group=GROUP_LINK,
+     tooltip="Threshold for non-neutral candles. Any coloured includes weak BUY/SELL bias. Directional requires the indicator's delta and relative-volume thresholds. Neutral candles are controlled separately below. Original-layout colours are not pressure signals.")
+bool allowNeutralInput = input.bool(true, "Allow neutral directional bias", group=GROUP_LINK)
+bool allowNeutralPressureInput = input.bool(true, "Allow neutral candle pressure", group=GROUP_LINK,
+     tooltip="A valid grade 0 can confirm either crossover direction when the indicator bias allows it. Missing/unconfirmed flow data is never neutral. Opposing pressure always blocks the trade.")
+
+string timezoneInput = input.string("Europe/Bucharest", "Trading timezone", group=GROUP_TIME,
+     tooltip="IANA timezone; daylight-saving changes are automatic.")
+bool window1EnabledInput = input.bool(true, "Enable window 1", group=GROUP_TIME)
+string window1Input = input.session("1000-1200", "Window 1", group=GROUP_TIME)
+bool window2EnabledInput = input.bool(true, "Enable window 2", group=GROUP_TIME)
+string window2Input = input.session("1900-2100", "Window 2", group=GROUP_TIME)
+string daysInput = input.string("23456", "Entry days (1=Sun ... 7=Sat)", group=GROUP_TIME)
+bool dateFilterInput = input.bool(false, "Limit entry dates", group=GROUP_TIME)
+int fromInput = input.time(timestamp("01 Jan 2021 00:00 +0000"), "From (inclusive)", group=GROUP_TIME)
+int untilInput = input.time(timestamp("01 Jan 2031 00:00 +0000"), "Until (exclusive)", group=GROUP_TIME,
+     tooltip="Periods restrict new entries. Existing SL/TP orders stay active after the period ends.")
+
+string directionInput = input.string("Both", "Trade direction", options=["Both", "Long only", "Short only"], group=GROUP_TRADE)
+float rrInput = input.float(1.5, "Take profit (R)", minval=0.1, step=0.1, group=GROUP_TRADE)
+float quantityStepInput = input.float(0.0, "Order size step (0 = symbol minimum)", minval=0.0, group=GROUP_TRADE,
+     tooltip="Risk budget is always 1% of Properties → Initial capital ($100 on the default $10,000 USD). Size rounds DOWN to the symbol minimum or a custom multiple. If minimum size exceeds the budget, skip the trade. Overrides Properties → Order size. Next-open gaps and costs can change actual risk.")
+int stopEmaLengthInput = input.int(20, "Stop EMA length", minval=1, maxval=500, group=GROUP_TRADE)
+float bufferInput = input.float(0.05, "EMA stop buffer (%)", minval=0, step=0.01, group=GROUP_TRADE,
+     tooltip="0.05 means 0.05%, not 5%. Long SL = signal EMA × (1 − buffer / 100); short SL = EMA × (1 + buffer / 100). Frozen at the signal close; rounded outward to a tick.")
+int crossEmaLengthInput = input.int(50, "Crossover EMA length", minval=1, maxval=500, group=GROUP_TRADE,
+     tooltip="Chart-timeframe EMA. Long: previous close <= previous EMA and current close > current EMA. Short: inverse. Pressure and allowed indicator bias must qualify on this same candle; later confirmation is ignored. The directional bias still comes from the linked indicator.")
+
+bool showEmasInput = input.bool(true, "Show EMAs", group=GROUP_VIEW)
+bool showTradesInput = input.bool(true, "Draw entry / stop / target and trade result", group=GROUP_VIEW)
+int keepTradesInput = input.int(100, "Trade drawings to retain", minval=1, maxval=200, group=GROUP_VIEW,
+     tooltip="Newest trades retained to respect TradingView object limits. All executed trades remain in Strategy Tester and its native trade markers.")
+bool shadeInput = input.bool(true, "Shade allowed signal candles", group=GROUP_VIEW)
+bool showStatusInput = input.bool(true, "Show status table", group=GROUP_VIEW)
+color stopColorInput = input.color(color.red, "Stop area", group=GROUP_VIEW)
+color targetColorInput = input.color(color.green, "Target area", group=GROUP_VIEW)
+int areaAlphaInput = input.int(85, "Area transparency", minval=0, maxval=100, group=GROUP_VIEW)
+
+// A signal candle must be wholly in a window and its expected next open must
+// precede the end. Equal endpoints mean 24 hours; overnight windows supported.
+f_windowAllowsBar(int barOpen, int barClose, string sessionText, string timezone) =>
+    int startHour = int(str.tonumber(str.substring(sessionText, 0, 2)))
+    int startMinute = int(str.tonumber(str.substring(sessionText, 2, 4)))
+    int endHour = int(str.tonumber(str.substring(sessionText, 5, 7)))
+    int endMinute = int(str.tonumber(str.substring(sessionText, 7, 9)))
+    int startMinutes = startHour * 60 + startMinute
+    int endMinutes = endHour * 60 + endMinute
+    int openMinutes = hour(barOpen, timezone) * 60 + minute(barOpen, timezone)
+    bool overnight = endMinutes <= startMinutes
+    int startDayOffset = overnight and openMinutes < startMinutes ? -1 : 0
+    int windowStart = timestamp(timezone, year(barOpen, timezone), month(barOpen, timezone), dayofmonth(barOpen, timezone) + startDayOffset, startHour, startMinute)
+    int windowEnd = timestamp(timezone, year(barOpen, timezone), month(barOpen, timezone), dayofmonth(barOpen, timezone) + startDayOffset + (overnight ? 1 : 0), endHour, endMinute)
+    not na(barClose) and barOpen >= windowStart and barClose > barOpen and (startMinutes == endMinutes ? barClose <= windowEnd : barClose < windowEnd)
+
+f_entryDirection(float pressure, float bias, int minimumGrade, bool allowNeutral, string mode, bool allowNeutralPressure = false, int crossoverDirection = 0) =>
+    bool validPressure = not na(pressure) and math.abs(pressure) <= 3 and pressure == math.round(pressure)
+    bool validBias = not na(bias) and (bias == -1 or bias == 0 or bias == 1)
+    bool neutral = allowNeutral and bias == 0
+    int direction = 0
+    if validPressure and validBias
+        direction := pressure >= minimumGrade and (bias == 1 or neutral) and mode != "Short only" ? 1 : pressure <= -minimumGrade and (bias == -1 or neutral) and mode != "Long only" ? -1 : 0
+        if pressure == 0 and allowNeutralPressure
+            direction := crossoverDirection == 1 and (bias == 1 or neutral) and mode != "Short only" ? 1 : crossoverDirection == -1 and (bias == -1 or neutral) and mode != "Long only" ? -1 : 0
+    direction
+
+// Close-to-close crossover only; a wick touch or an intrabar crossing is insufficient.
+// No stored setup: pressure arriving on a later candle cannot qualify this cross.
+f_crossoverSignal(int direction, float lastClose, float ema, float previousClose, float previousEma) =>
+    int signal = 0
+    if not na(lastClose) and not na(ema) and not na(previousClose) and not na(previousEma)
+        signal := direction == 1 and previousClose <= previousEma and lastClose > ema ? 1 : direction == -1 and previousClose >= previousEma and lastClose < ema ? -1 : 0
+    signal
+
+f_stop(int direction, float ema, float buffer, float tick) =>
+    float raw = ema * (1 - direction * buffer / 100)
+    direction == 1 ? math.floor(raw / tick) * tick : math.ceil(raw / tick) * tick
+
+f_validStop(int direction, float entry, float stop, float tick) =>
+    not na(stop) and direction * (entry - stop) >= tick * 0.999999
+
+f_target(int direction, float entry, float stop, float rr, float tick) =>
+    float raw = entry + direction * math.abs(entry - stop) * rr
+    direction == 1 ? math.ceil(raw / tick) * tick : math.floor(raw / tick) * tick
+
+f_riskBudget(float capital) =>
+    capital * 0.01
+
+// Unit risk is in the account currency, including the instrument's point value.
+// Round down; never force a minimum contract that exceeds the budget.
+f_riskQuantity(float budget, float unitRisk, float minimumQty, float requestedStep) =>
+    float result = na
+    if not na(unitRisk) and not na(minimumQty) and budget > 0 and unitRisk > 0 and minimumQty > 0
+        float step = minimumQty * math.max(1.0, math.ceil(requestedStep / minimumQty - 0.000000001))
+        result := math.floor((budget / unitRisk) / step) * step
+    result
+
+// At a historical fill callback OHLC already describes the completed candle.
+// Position/count changes distinguish callbacks; confirmed alone is insufficient.
+f_canSignal(bool confirmed, bool fillPass, bool flat, bool pending, int currentBar, int lastExitBar, int lastSignalBar) =>
+    confirmed and not fillPass and flat and not pending and (na(lastExitBar) or currentBar > lastExitBar) and (na(lastSignalBar) or currentBar > lastSignalBar)
+
+if barstate.isfirst
+    if not chart.is_standard or not timeframe.isintraday
+        runtime.error("Use standard intraday candles; the original setup uses 1 minute.")
+    if dateFilterInput and fromInput >= untilInput
+        runtime.error("From must precede Until.")
+    if str.length(daysInput) == 0
+        runtime.error("Choose entry days: 1=Sunday through 7=Saturday.")
+    for i = 0 to str.length(daysInput) - 1
+        if not str.contains("1234567", str.substring(daysInput, i, i + 1))
+            runtime.error("Entry days must contain only digits 1 through 7.")
+
+float stopEma = ta.ema(close, stopEmaLengthInput)
+float crossEma = ta.ema(close, crossEmaLengthInput)
+bool window1 = f_windowAllowsBar(time, time_close, window1Input, timezoneInput)
+bool window2 = f_windowAllowsBar(time, time_close, window2Input, timezoneInput)
+bool inWindow = (window1EnabledInput and window1) or (window2EnabledInput and window2)
+bool allowedDate = not dateFilterInput or (time >= fromInput and time_close < untilInput)
+bool allowedDay = not na(time_close) and str.contains(daysInput, str.tostring(dayofweek(time_close, timezoneInput)))
+int minimumGrade = pressureInput == "Strong only" ? 3 : pressureInput == "Directional or strong" ? 2 : 1
+// Price crossing provides direction when both pressure and bias are neutral.
+int crossoverDirection = f_crossoverSignal(1, close, crossEma, close[1], crossEma[1]) + f_crossoverSignal(-1, close, crossEma, close[1], crossEma[1])
+int pressureDirection = f_entryDirection(pressureSourceInput, biasSourceInput, minimumGrade, allowNeutralInput, directionInput, allowNeutralPressureInput, crossoverDirection)
+int signalDirection = f_crossoverSignal(pressureDirection, close, crossEma, close[1], crossEma[1])
+float riskBudget = f_riskBudget(strategy.initial_capital)
+float accountPointValue = strategy.convert_to_account(syminfo.pointvalue)
+
+// varip retains order state through realtime rollback and repeated fill passes.
+varip float seenPosition = 0.0
+varip int seenClosed = 0
+varip bool pending = false
+varip float pendingStop = na
+varip float pendingPointValue = na
+varip float plannedRisk = na
+varip float activeQuantity = na
+varip float activeInitialRisk = na
+varip int expectedOpen = na
+varip int lastSignalBar = na
+varip int lastExitBar = na
+varip int activeSide = 0
+varip float activeEntry = na
+varip float activeStop = na
+varip float activeTarget = na
+varip int activeEntryTime = na
+varip int activeExitTime = na
+varip float activeExitPrice = na
+varip bool rejectedFill = false
+bool fillPass = strategy.position_size != seenPosition or strategy.closedtrades != seenClosed
+
+if fillPass and strategy.position_size != 0 and seenPosition == 0
+    activeSide := strategy.position_size > 0 ? 1 : -1
+    activeEntry := strategy.position_avg_price
+    activeStop := pendingStop
+    activeQuantity := math.abs(strategy.position_size)
+    activeInitialRisk := math.abs(activeEntry - activeStop) * activeQuantity * pendingPointValue
+    activeEntryTime := strategy.opentrades.entry_time(strategy.opentrades - 1)
+    activeExitTime := na
+    activeExitPrice := na
+    // Missing bars/session gaps can delay a market order beyond the intended open.
+    // It cannot be retroactively cancelled: immediately flatten and label it.
+    rejectedFill := time != expectedOpen or not f_validStop(activeSide, activeEntry, activeStop, syminfo.mintick)
+    activeTarget := rejectedFill ? na : f_target(activeSide, activeEntry, activeStop, rrInput, syminfo.mintick)
+    pending := false
+    if rejectedFill
+        strategy.cancel_all()
+        strategy.close_all(comment="Rejected fill: gap / invalid stop", immediately=true)
+
+if fillPass and strategy.closedtrades > seenClosed
+    int lastTrade = strategy.closedtrades - 1
+    activeExitTime := strategy.closedtrades.exit_time(lastTrade)
+    activeExitPrice := strategy.closedtrades.exit_price(lastTrade)
+    lastExitBar := bar_index
+    pending := false
+
+// Frozen brackets remain live regardless of time window or subsequent signals.
+if strategy.position_size > 0 and not rejectedFill
+    strategy.exit("Long SL/TP", "Long", stop=activeStop, limit=activeTarget)
+if strategy.position_size < 0 and not rejectedFill
+    strategy.exit("Short SL/TP", "Short", stop=activeStop, limit=activeTarget)
+
+bool canSignal = f_canSignal(barstate.isconfirmed, fillPass, strategy.position_size == 0, pending, bar_index, lastExitBar, lastSignalBar)
+bool invalidStop = false
+string sizingIssue = ""
+if linkedInput and canSignal and inWindow and allowedDate and allowedDay and signalDirection != 0
+    float proposedStop = f_stop(signalDirection, stopEma, bufferInput, syminfo.mintick)
+    invalidStop := not f_validStop(signalDirection, close, proposedStop, syminfo.mintick)
+    if not invalidStop
+        float unitRisk = math.abs(close - proposedStop) * accountPointValue
+        float quantity = f_riskQuantity(riskBudget, unitRisk, syminfo.mincontract, quantityStepInput)
+        sizingIssue := riskBudget <= 0 ? "Capital risk budget is zero" : strategy.equity <= 0 ? "No positive account equity" : na(unitRisk) or unitRisk <= 0 ? "Symbol value / currency conversion unavailable" : na(quantity) ? "Symbol minimum quantity unavailable" : quantity <= 0 or quantity < syminfo.mincontract ? "Minimum order size exceeds 1% risk budget" : ""
+        if sizingIssue == ""
+            pending := true
+            pendingStop := proposedStop
+            pendingPointValue := accountPointValue
+            plannedRisk := quantity * unitRisk
+            expectedOpen := time_close
+            lastSignalBar := bar_index
+            if signalDirection == 1
+                strategy.entry("Long", strategy.long, qty=quantity, comment="EMA cross + neutral/BUY pressure + bias")
+                strategy.exit("Long SL/TP", "Long", stop=pendingStop)
+            else
+                strategy.entry("Short", strategy.short, qty=quantity, comment="EMA cross + neutral/SELL pressure + bias")
+                strategy.exit("Short SL/TP", "Short", stop=pendingStop)
+
+// An unaffordable order can be rejected by the emulator without a fill callback.
+// Clear a previously submitted order with no fill at the next candle close.
+if barstate.isconfirmed and not fillPass and pending and bar_index > lastSignalBar
+    strategy.cancel_all()
+    pending := false
+
+seenPosition := strategy.position_size
+seenClosed := strategy.closedtrades
+
+// Drawing state intentionally uses var (not varip). Rollback recreates provisional
+// drawings from the retained fill state, then commits the final drawings at close.
+var array<box> riskBoxes = array.new<box>()
+var array<box> rewardBoxes = array.new<box>()
+var array<line> entryLines = array.new<line>()
+var array<label> tradeLabels = array.new<label>()
+var int drawnEntryTime = na
+if showTradesInput and not na(activeEntryTime)
+    int rightTime = na(activeExitTime) ? time_close : math.max(activeExitTime, activeEntryTime + int(timeframe.in_seconds() * 1000))
+    float drawnStop = na(activeStop) ? activeEntry : activeStop
+    float drawnTarget = na(activeTarget) ? activeEntry : activeTarget
+    if na(drawnEntryTime) or drawnEntryTime != activeEntryTime
+        // Delete first, so even the configured maximum stays below object caps.
+        if riskBoxes.size() >= keepTradesInput
+            box.delete(riskBoxes.shift())
+            box.delete(rewardBoxes.shift())
+            line.delete(entryLines.shift())
+            label.delete(tradeLabels.shift())
+        riskBoxes.push(box.new(activeEntryTime, math.max(activeEntry, drawnStop), rightTime, math.min(activeEntry, drawnStop), xloc=xloc.bar_time, border_color=stopColorInput, bgcolor=color.new(stopColorInput, areaAlphaInput)))
+        rewardBoxes.push(box.new(activeEntryTime, math.max(activeEntry, drawnTarget), rightTime, math.min(activeEntry, drawnTarget), xloc=xloc.bar_time, border_color=targetColorInput, bgcolor=color.new(targetColorInput, areaAlphaInput)))
+        entryLines.push(line.new(activeEntryTime, activeEntry, rightTime, activeEntry, xloc=xloc.bar_time, color=chart.fg_color, style=line.style_dashed))
+        tradeLabels.push(label.new(activeEntryTime, activeEntry, "", xloc=xloc.bar_time, style=activeSide == 1 ? label.style_label_up : label.style_label_down, color=activeSide == 1 ? targetColorInput : stopColorInput, textcolor=color.white, size=size.small))
+        drawnEntryTime := activeEntryTime
+    box.set_right(riskBoxes.last(), rightTime)
+    box.set_right(rewardBoxes.last(), rightTime)
+    line.set_x2(entryLines.last(), rightTime)
+    float initialRisk = math.abs(activeEntry - drawnStop)
+    float resultR = not na(activeExitPrice) and initialRisk > 0 ? activeSide * (activeExitPrice - activeEntry) / initialRisk : na
+    string result = rejectedFill ? " · REJECTED GAP/STOP" : na(activeExitTime) ? " · OPEN" : " · " + str.tostring(resultR, "#.##") + "R"
+    string caption = (activeSide == 1 ? "LONG" : "SHORT") + result
+    label.set_text(tradeLabels.last(), caption)
+    label.set_tooltip(tradeLabels.last(), caption + "\nEntry " + str.tostring(activeEntry, format.mintick) + "\nSL " + str.tostring(activeStop, format.mintick) + "\nTP " + str.tostring(activeTarget, format.mintick) + "\nQty " + str.tostring(activeQuantity, "#.########") + "\nRisk at fill " + str.tostring(activeInitialRisk, "#.##") + " " + strategy.account_currency + " (before costs)\nR before costs; shaded boxes show planned risk/reward.")
+
+plot(showEmasInput ? stopEma : na, "Stop EMA (20)", color=color.white, linewidth=2)
+plot(showEmasInput ? crossEma : na, "Crossover EMA (50)", color=color.red, linewidth=2)
+bgcolor(shadeInput and inWindow and allowedDate and allowedDay ? color.new(color.teal, 94) : na, title="Allowed signal period")
+plot(pressureSourceInput, "Linked pressure grade", display=display.data_window)
+plot(biasSourceInput, "Linked directional bias", display=display.data_window)
+plot(riskBudget, "Risk budget (1% initial capital)", display=display.data_window)
+plot(pending ? plannedRisk : na, "Submitted SL risk (account currency)", display=display.data_window)
+plot(strategy.position_size != 0 ? activeInitialRisk : na, "Initial fill-to-stop risk (account currency)", display=display.data_window)
+
+var table status = table.new(position.bottom_right, 1, 3)
+if barstate.islast and showStatusInput
+    string state = not linkedInput ? "Connect both sources, then enable link" : na(pressureSourceInput) or na(biasSourceInput) ? "Indicator data unavailable" : math.abs(pressureSourceInput) > 3 or math.abs(biasSourceInput) > 1 ? "Check selected indicator sources" : strategy.position_size != 0 ? "Trade open · frozen SL / TP" : pending ? "Entry submitted for next open" : not inWindow or not allowedDate or not allowedDay ? "Outside allowed entry period" : invalidStop ? "Skipped · EMA stop on wrong side / less than one tick" : "Waiting for same-candle EMA cross + pressure + bias"
+    table.cell(status, 0, 0, "PRESSURE EMA · " + str.tostring(rrInput) + "R · buffer " + str.tostring(bufferInput) + "%", bgcolor=color.new(color.teal, 25), text_color=color.white)
+    table.cell(status, 0, 1, (sizingIssue != "" ? "Skipped · " + sizingIssue : state) + "\n" + timezoneInput, bgcolor=chart.bg_color, text_color=chart.fg_color)
+    string riskText = "1% capital risk: " + str.tostring(riskBudget, "#.##") + " " + strategy.account_currency
+    if strategy.position_size != 0
+        riskText += "\nAt fill: " + str.tostring(activeInitialRisk, "#.##") + " · Qty " + str.tostring(activeQuantity, "#.########")
+    else if pending
+        riskText += "\nPlanned: " + str.tostring(plannedRisk, "#.##")
+    table.cell(status, 0, 2, riskText, bgcolor=chart.bg_color, text_color=chart.fg_color)
