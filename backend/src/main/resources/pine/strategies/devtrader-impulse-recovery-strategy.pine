@@ -289,6 +289,61 @@ const string SHORT_ORDER = "IR Short"
 const string BRACKET = "IR Bracket"
 const string NO_REASON = ""
 
+const string CONFLUENCE = "Entry Confluence"
+const string OBSERVE = "Observe"
+const string FILTER = "Filter"
+string confluenceMode = input.string("Off", "Confluence mode", ["Off", OBSERVE, FILTER], group = CONFLUENCE)
+bool voteSweep = input.bool(true, "Displacement sweep reversal", group = CONFLUENCE)
+bool voteCorridor = input.bool(true, "Low-resistance corridor", group = CONFLUENCE)
+bool voteWick = input.bool(true, "No-wick retest", group = CONFLUENCE)
+bool voteOpening = input.bool(true, "Opening range breakout", group = CONFLUENCE)
+bool voteTrend = input.bool(true, "Multi-timeframe structure trend", group = CONFLUENCE)
+bool voteBos = input.bool(true, "Valid BOS pullback", group = CONFLUENCE)
+int minVotes = input.int(2, "Minimum aligned signals", minval = 1, maxval = 6, group = CONFLUENCE)
+int recentSignalBars = input.int(8, "Maximum age of wick retest and BOS (bars)", minval = 0, maxval = 50, group = CONFLUENCE)
+bool researchTags = input.bool(false, "Export entry research tags", group = CONFLUENCE,
+     tooltip = "Includes planned stop information and the six signal readings in the TradingView List of Trades export.")
+
+const string SWEEP_CONTEXT = "Confluence · Sweep Reversal"
+int sweepPivotLength = input.int(3, "Swing length", minval = 1, maxval = 20, group = SWEEP_CONTEXT)
+int sweepMaxBars = input.int(10, "Maximum bars to structure break", minval = 5, maxval = 20, group = SWEEP_CONTEXT)
+int sweepWindowBars = input.int(20, "Bars in the post-shift window", minval = 1, maxval = 100, group = SWEEP_CONTEXT)
+float sweepBodyAtr = input.float(0.8, "Minimum candle body / ATR", minval = 0.1, group = SWEEP_CONTEXT)
+float sweepGapAtr = input.float(0.15, "Minimum FVG / ATR", minval = 0, group = SWEEP_CONTEXT)
+
+const string CORRIDOR_CONTEXT = "Confluence · Resistance Corridor"
+int poolLength = input.int(30, "Target pool swing length", minval = 2, maxval = 100, group = CORRIDOR_CONTEXT)
+int obstacleLength = input.int(10, "Intervening swing length", minval = 1, maxval = 50, group = CORRIDOR_CONTEXT)
+int maxLowResistance = input.int(0, "Maximum obstacles for a low-resistance vote", minval = 0, group = CORRIDOR_CONTEXT)
+float corridorMinR = input.float(0, "Minimum room to liquidity pool (R)", minval = 0, step = 0.25, group = CORRIDOR_CONTEXT,
+     tooltip = "In Filter mode, a positive value requires an unswept pool at least this far from the planned entry. Zero disables this check.")
+
+const string WICK_CONTEXT = "Confluence · No-Wick Retest"
+int wickTolerance = input.int(0, "Wick tolerance (ticks)", minval = 0, group = WICK_CONTEXT)
+int wickInventory = input.int(3, "Recent untapped levels", minval = 1, maxval = 50, group = WICK_CONTEXT)
+bool wickTrendOnChart = input.bool(false, "Use chart EMA trend for longer tests", group = WICK_CONTEXT,
+     tooltip = "By default the vote uses completed one-minute EMA20/50 and price alignment. Enable to use chart EMA20/50 when historical one-minute bars are unavailable.")
+
+const string OPENING_CONTEXT = "Confluence · Opening Range"
+string openingSession = input.session("0900-0930", "Opening range", group = OPENING_CONTEXT)
+string openingZone = input.string("Europe/Berlin", "Opening range timezone", group = OPENING_CONTEXT)
+float openingTargetFraction = input.float(50, "Target step (% of range)", minval = 1, group = OPENING_CONTEXT) / 100
+float openingMinR = input.float(0, "Minimum room to next OR target (R)", minval = 0, step = 0.25, group = OPENING_CONTEXT,
+     tooltip = "In Filter mode, a positive value requires an aligned breakout and room to the next unhit extension. Zero disables this check.")
+
+const string TREND_CONTEXT = "Confluence · Structure Trend"
+int trendPivotLength = input.int(5, "Swing length", minval = 1, maxval = 30, group = TREND_CONTEXT)
+string trendTfA = input.timeframe("15", "Faster structure timeframe", group = TREND_CONTEXT)
+string trendTfB = input.timeframe("60", "Slower structure timeframe", group = TREND_CONTEXT)
+
+const string BOS_CONTEXT = "Confluence · Valid BOS Pullback"
+int bosPivotLength = input.int(3, "Swing length", minval = 1, maxval = 30, group = BOS_CONTEXT)
+int bosSwingLookback = input.int(48, "Previous swing lookback (bars)", minval = 6, maxval = 500, group = BOS_CONTEXT)
+int bosCleanBars = input.int(5, "Minimum bars without a retest", minval = 0, maxval = 100, group = BOS_CONTEXT)
+int bosInvalidTicks = input.int(4, "Close invalidation tolerance (ticks)", minval = 0, group = BOS_CONTEXT)
+int bosExtensionTicks = input.int(1, "Minimum initial break (ticks)", minval = 1, group = BOS_CONTEXT)
+int bosExpiry = input.int(120, "Maximum setup age (bars)", minval = 5, maxval = 500, group = BOS_CONTEXT)
+
 type Setup
     varip int state = 0
     varip int side = 0
@@ -326,6 +381,7 @@ type Setup
     varip string vwapStatus = "WAIT"
     varip string recoveryStatus = "WAIT"
     varip string sizingStatus = "WAIT"
+    varip string confluenceMask = "------"
 
 type Trade
     varip int side = 0
@@ -366,6 +422,8 @@ type Counts
     varip int filled = 0
     varip int orderCancelled = 0
     varip int riskRejected = 0
+    varip int confluenceChecked = 0
+    varip int confluenceBlocked = 0
     varip int dailyBlocked = 0
 
 f_side(int side) => side == 1 ? "LONG" : side == -1 ? "SHORT" : "—"
@@ -620,6 +678,316 @@ method finish(Setup s, Counts counts, int state, string reason, int index, int s
 f_emaPass(int side, float price, float ema, float comparison) =>
     not na(ema) and side * (price - ema) > 0 and (not useEmaSlope or (not na(comparison) and side * (ema - comparison) > 0))
 
+// Confirmed-bar ports of the six DevTrader studies. The strategy owns the orders and bracket.
+const int VOTE_UNAVAILABLE = -1
+const int VOTE_OFF = -2
+const int MAX_POOLS = 100
+const int MAX_OBSTACLES = 200
+const int MAX_CORRIDOR_GAPS = 150
+
+type ConfluenceSwing
+    int side
+    float price
+    int origin
+    varip bool swept = false
+
+type ConfluenceGap
+    int side
+    float top
+    float bottom
+
+type ConfluenceEvent
+    varip int side = 0
+    varip int foundBar = na
+
+method record(ConfluenceEvent e, int side) =>
+    e.side := side
+    e.foundBar := bar_index
+
+method vote(ConfluenceEvent e, bool ready, int side, int age) =>
+    not ready ? VOTE_UNAVAILABLE : e.side == side and bar_index - e.foundBar <= age ? 1 : 0
+
+type SweepContext
+    varip float swingHigh = na
+    varip float swingLow = na
+    varip float priorHigh = na
+    varip float priorLow = na
+    varip int pendingSide = 0
+    varip int sweepBar = na
+    varip float brokenLevel = na
+    varip bool foundGap = false
+
+method updateSweep(SweepContext s, ConfluenceEvent event, float pivotHigh, float pivotLow, float atr) =>
+    if not na(pivotHigh)
+        s.priorHigh := s.swingHigh
+        s.swingHigh := pivotHigh
+    if not na(pivotLow)
+        s.priorLow := s.swingLow
+        s.swingLow := pivotLow
+    bool bullBody = close > open and close - open >= atr * sweepBodyAtr
+    bool bearBody = close < open and open - close >= atr * sweepBodyAtr
+    bool bullGap = low > high[2] and low - high[2] >= atr * sweepGapAtr
+    bool bearGap = high < low[2] and low[2] - high >= atr * sweepGapAtr
+    // Close through an already known level, then wait for the displaced break back through the opposing swing.
+    bool highSweep = bullBody and s.swingLow > s.priorLow and close > s.swingHigh and close[1] <= s.swingHigh
+    bool lowSweep = bearBody and s.swingHigh < s.priorHigh and close < s.swingLow and close[1] >= s.swingLow
+    if highSweep or lowSweep
+        s.pendingSide := lowSweep ? 1 : -1
+        s.sweepBar := bar_index
+        s.brokenLevel := lowSweep ? s.swingHigh : s.swingLow
+        s.foundGap := lowSweep ? bullGap : bearGap
+    else if s.pendingSide != 0
+        if bar_index - s.sweepBar > sweepMaxBars
+            s.pendingSide := 0
+        else
+            bool longShift = s.pendingSide == 1
+            s.foundGap := s.foundGap or (longShift ? bullGap : bearGap)
+            bool crossed = longShift ? close > s.brokenLevel and close[1] <= s.brokenLevel :
+                 close < s.brokenLevel and close[1] >= s.brokenLevel
+            if s.foundGap and crossed and (longShift ? bullBody : bearBody)
+                event.record(s.pendingSide)
+                s.pendingSide := 0
+    s.pendingSide
+
+f_storeSwings(array<ConfluenceSwing> swings, float pivotHigh, float pivotLow, int length, int cap) =>
+    if not na(pivotHigh)
+        swings.push(ConfluenceSwing.new(1, pivotHigh, bar_index - length))
+    if not na(pivotLow)
+        swings.push(ConfluenceSwing.new(-1, pivotLow, bar_index - length))
+    while swings.size() > cap
+        swings.shift()
+
+f_swingSweeps(array<ConfluenceSwing> swings) =>
+    for swing in swings
+        if not swing.swept and (swing.side == 1 ? high > swing.price : low < swing.price)
+            swing.swept := true
+
+f_updateCorridor(array<ConfluenceSwing> pools, array<ConfluenceSwing> obstacles, array<ConfluenceGap> gaps,
+     float poolHigh, float poolLow, float obstacleHigh, float obstacleLow) =>
+    f_storeSwings(pools, poolHigh, poolLow, poolLength, MAX_POOLS)
+    f_storeSwings(obstacles, obstacleHigh, obstacleLow, obstacleLength, MAX_OBSTACLES)
+    f_swingSweeps(pools)
+    f_swingSweeps(obstacles)
+    if low > high[2]
+        gaps.push(ConfluenceGap.new(1, low, high[2]))
+    if high < low[2]
+        gaps.push(ConfluenceGap.new(-1, low[2], high))
+    int gapCount = gaps.size()
+    for offset = 0 to (gapCount == 0 ? na : gapCount - 1)
+        int index = gapCount - 1 - offset
+        ConfluenceGap gap = gaps.get(index)
+        if gap.side == 1 ? low <= gap.bottom : high >= gap.top
+            gaps.remove(index)
+    if gaps.size() > MAX_CORRIDOR_GAPS
+        gaps.shift()
+
+f_corridor(array<ConfluenceSwing> pools, array<ConfluenceSwing> obstacles, array<ConfluenceGap> gaps, int side) =>
+    float target = na
+    for pool in pools
+        if pool.side == side and not pool.swept and side * (pool.price - close) > 0 and (na(target) or side * (pool.price - target) < 0)
+            target := pool.price
+    int intact = 0
+    if not na(target)
+        for swing in obstacles
+            if not swing.swept and side * (swing.price - close) > 0 and side * (target - swing.price) > 0
+                intact += 1
+        for gap in gaps
+            bool overlaps = side == 1 ? gap.top > close and gap.bottom < target : gap.bottom < close and gap.top > target
+            if gap.side == -side and overlaps
+                intact += 1
+    [na(target) ? VOTE_UNAVAILABLE : intact <= maxLowResistance ? 1 : 0, target]
+
+f_oneMinuteTrend() =>
+    [time_close, close, ta.ema(close, 20), ta.ema(close, 50)]
+
+f_prevOneMinuteTrend() =>
+    [stamp, price, fast, slow] = f_oneMinuteTrend()
+    [stamp[1], price[1], fast[1], slow[1]]
+
+f_wickTrend(float price, float fast, float slow) =>
+    na(price) or na(fast) or na(slow) ? na : fast > slow and price > fast ? 1 : fast < slow and price < fast ? -1 : 0
+
+f_updateWick(array<ConfluenceSwing> levels, int trend) =>
+    int count = levels.size()
+    bool tappedWithTrend = false
+    for offset = 0 to (count == 0 ? na : count - 1)
+        int index = count - 1 - offset
+        ConfluenceSwing level = levels.get(index)
+        if low <= level.price and high >= level.price
+            tappedWithTrend := tappedWithTrend or level.side == trend
+            levels.remove(index)
+    float tolerance = syminfo.mintick * wickTolerance
+    if close > open and open - low <= tolerance
+        levels.push(ConfluenceSwing.new(1, low, bar_index))
+    if close < open and high - open <= tolerance
+        levels.push(ConfluenceSwing.new(-1, high, bar_index))
+    if levels.size() > wickInventory
+        levels.shift()
+    tappedWithTrend ? trend : 0
+
+type OpeningContext
+    varip int day = na
+    varip int observedThrough = na
+    varip float rangeHigh = na
+    varip float rangeLow = na
+    varip float farHighClose = na
+    varip float farLowClose = na
+    varip bool complete = false
+    varip bool allowUp = true
+    varip bool allowDown = true
+    varip int side = 0
+
+method updateOpening(OpeningContext s, int startMinute, int endMinute) =>
+    int start = f_clock(time, openingZone, startMinute)
+    int finish = f_clock(time, openingZone, endMinute)
+    if s.day != start or na(s.day)
+        s.day := start
+        s.observedThrough := na
+        s.complete := false
+        s.side := 0
+        s.allowUp := true
+        s.allowDown := true
+    if time == start
+        s.rangeHigh := high
+        s.rangeLow := low
+    if (time == start or time == s.observedThrough) and time < finish and time_close <= finish
+        s.rangeHigh := math.max(s.rangeHigh, high)
+        s.rangeLow := math.min(s.rangeLow, low)
+        s.observedThrough := time_close
+        if time_close == finish and s.rangeHigh > s.rangeLow
+            s.complete := true
+            s.farHighClose := s.rangeHigh
+            s.farLowClose := s.rangeLow
+    if s.complete and time >= finish
+        float midpoint = (s.rangeHigh + s.rangeLow) / 2
+        if close < midpoint
+            s.allowUp := true
+            if s.side == 1
+                s.side := 0
+        if close > midpoint
+            s.allowDown := true
+            if s.side == -1
+                s.side := 0
+        if s.allowUp and close > s.rangeHigh and close[1] <= s.rangeHigh
+            s.side := 1
+            s.allowUp := false
+        if s.allowDown and close < s.rangeLow and close[1] >= s.rangeLow
+            s.side := -1
+            s.allowDown := false
+        s.farHighClose := math.max(s.farHighClose, close)
+        s.farLowClose := math.min(s.farLowClose, close)
+
+f_nextOpeningTarget(int side, float edge, float step, float extreme, float entry, float tick) =>
+    float reached = side == 1 ? math.max(extreme, entry) : math.min(extreme, entry)
+    // Select the first projected, tick-rounded level strictly beyond the observed close and planned entry.
+    float boundary = (side * (reached - edge) + tick * 0.5) / step
+    float steps = math.max(1, side == 1 ? math.ceil(boundary) : math.floor(boundary) + 1)
+    math.round_to_mintick(edge + side * step * steps)
+
+method openingTarget(OpeningContext s, int side, float entry) =>
+    float step = (s.rangeHigh - s.rangeLow) * openingTargetFraction
+    float edge = side == 1 ? s.rangeHigh : s.rangeLow
+    float extreme = side == 1 ? s.farHighClose : s.farLowClose
+    s.complete and s.side == side ? f_nextOpeningTarget(side, edge, step, extreme, entry, syminfo.mintick) : na
+
+f_structureTrend(simple int length) =>
+    float ph = ta.pivothigh(high, length, length)
+    float pl = ta.pivotlow(low, length, length)
+    float lastHigh = ta.valuewhen(not na(ph), ph, 0)
+    float lastLow = ta.valuewhen(not na(pl), pl, 0)
+    int broken = close > lastHigh ? 1 : close < lastLow ? -1 : 0
+    ta.valuewhen(broken != 0, broken, 0)
+
+f_confirmedStructure(simple string tf, simple int seconds, simple int onChartSeconds, simple int length) =>
+    if seconds > onChartSeconds
+        request.security(syminfo.tickerid, tf, f_structureTrend(length)[1], lookahead = barmerge.lookahead_on)
+    else
+        f_structureTrend(length)
+
+type BosCandidate
+    int side
+    int startBar
+    float reference
+    varip float extreme
+    varip int extremeBar
+    varip int cleanBars = 0
+    varip bool retested = false
+
+f_updateBos(array<ConfluenceSwing> swings, array<ConfluenceSwing> retired, array<BosCandidate> pending,
+     ConfluenceEvent event, float ph, float pl) =>
+    f_storeSwings(swings, ph, pl, bosPivotLength, 2 * bosSwingLookback)
+    while swings.size() > 0 and bar_index - swings.first().origin > bosSwingLookback
+        swings.shift()
+    while retired.size() > 0 and bar_index - retired.first().origin > bosSwingLookback + bosPivotLength
+        retired.shift()
+
+    int count = pending.size()
+    int completedSide = 0
+    for offset = 0 to (count == 0 ? na : count - 1)
+        int index = count - 1 - offset
+        BosCandidate s = pending.get(index)
+        if bar_index - s.startBar > bosExpiry or s.side * (close - s.reference) < -bosInvalidTicks * syminfo.mintick
+            pending.remove(index)
+        else if not s.retested
+            float extreme = s.side == 1 ? high : low
+            if s.side * (extreme - s.extreme) > 0
+                s.extreme := extreme
+                s.extremeBar := bar_index
+            bool touch = low <= s.reference and high >= s.reference
+            if touch and s.cleanBars >= bosCleanBars and bar_index - s.extremeBar >= bosPivotLength
+                s.retested := true
+            s.cleanBars := touch ? 0 : s.cleanBars + 1
+        else if s.side * (close - s.extreme) > 0
+            retired.push(ConfluenceSwing.new(s.side, s.extreme, bar_index))
+            completedSide := s.side
+            pending.remove(index)
+    if completedSide != 0
+        event.record(completedSide)
+
+    float priorHigh = na
+    float priorLow = na
+    for swing in swings
+        bool excluded = false
+        for level in retired
+            if level.side == swing.side and level.price == swing.price
+                excluded := true
+                break
+        if not excluded
+            if swing.side == 1 and (na(priorHigh) or swing.price > priorHigh)
+                priorHigh := swing.price
+            if swing.side == -1 and (na(priorLow) or swing.price < priorLow)
+                priorLow := swing.price
+    float extension = bosExtensionTicks * syminfo.mintick
+    int freshSide = completedSide != 1 and close > priorHigh + extension and close[1] <= priorHigh ? 1 :
+         completedSide != -1 and close < priorLow - extension and close[1] >= priorLow ? -1 : 0
+    float reference = freshSide == 1 ? priorHigh : priorLow
+    int remaining = pending.size()
+    for offset = 0 to (remaining == 0 ? na : remaining - 1)
+        int index = remaining - 1 - offset
+        BosCandidate s = pending.get(index)
+        bool retiredReference = false
+        for level in retired
+            if level.side == s.side and level.price == s.reference
+                retiredReference := true
+                break
+        if retiredReference
+            pending.remove(index)
+        else if freshSide == s.side and s.retested and math.abs(reference - s.extreme) <= syminfo.mintick
+            freshSide := 0
+    if freshSide != 0
+        int active = pending.size()
+        for offset = 0 to (active == 0 ? na : active - 1)
+            int index = active - 1 - offset
+            if pending.get(index).side != freshSide
+                pending.remove(index)
+        pending.push(BosCandidate.new(freshSide, bar_index, reference, freshSide == 1 ? high : low, bar_index))
+
+f_voteMark(int reading) =>
+    reading == VOTE_OFF ? "-" : reading == VOTE_UNAVAILABLE ? "x" : str.tostring(reading)
+
+f_hasRoom(int side, float entry, float target, float risk, float minimumR) =>
+    minimumR == 0 or (not na(target) and side * (target - entry) >= risk * minimumR)
+
 int chartSeconds = timeframe.in_seconds()
 string atrTf = atrTimeframe == "" ? timeframe.period : atrTimeframe
 string emaTf = emaTimeframe == "" ? timeframe.period : emaTimeframe
@@ -627,7 +995,25 @@ int atrSeconds = timeframe.in_seconds(atrTf)
 int emaSeconds = timeframe.in_seconds(emaTf)
 bool needsEma = useEma or useBands or showEma or showBands
 
+bool confluenceActive = confluenceMode != "Off"
+bool needsCorridor = confluenceActive and (voteCorridor or corridorMinR > 0)
+bool needsOpening = confluenceActive and (voteOpening or openingMinR > 0)
+int openingStart = f_sessionMinute(openingSession, 0)
+int openingEnd = f_sessionMinute(openingSession, 5)
+int structureSecondsA = timeframe.in_seconds(trendTfA)
+int structureSecondsB = timeframe.in_seconds(trendTfB)
+int enabledVotes = (voteSweep ? 1 : 0) + (voteCorridor ? 1 : 0) + (voteWick ? 1 : 0) +
+     (voteOpening ? 1 : 0) + (voteTrend ? 1 : 0) + (voteBos ? 1 : 0)
+
 if barstate.isfirst
+    if confluenceMode == FILTER and minVotes > enabledVotes
+        runtime.error("Minimum aligned signals exceeds the number of enabled confluence signals.")
+    if needsOpening and (openingStart >= openingEnd or chartSeconds > (openingEnd - openingStart) * 60)
+        runtime.error("The opening range must be a same-day interval at least as long as one chart bar.")
+    if confluenceActive and voteTrend and (structureSecondsA < chartSeconds or structureSecondsB < chartSeconds)
+        runtime.error("Structure trend timeframes must be the chart timeframe or higher.")
+    if needsCorridor and obstacleLength >= poolLength
+        runtime.error("The intervening swing length must be shorter than the target pool swing length.")
     if not chart.is_standard or timeframe.isticks or na(chartSeconds)
         runtime.error("Use a standard, time-based OHLC chart for consistent signal and order prices.")
     if atrSeconds < chartSeconds
@@ -783,10 +1169,13 @@ method submit(Setup s) =>
     string nativeEntry = f_json(f_side(s.side) + "_ENTRY_FILLED", s.side, s.id, s.signalTime, qty = s.quantity)
     string stopMessage = f_json("STOP_LOSS_FILLED", s.side, s.id, s.signalTime, stop = s.absoluteStop, qty = s.quantity)
     string profitMessage = f_json("TAKE_PROFIT_FILLED", s.side, s.id, s.signalTime, qty = s.quantity)
+    string stopKind = na(s.absoluteStop) ? "R" : "A"
+    float stopTag = na(s.absoluteStop) ? s.relativeStopTicks * syminfo.mintick : s.absoluteStop
+    string entryComment = researchTags ? "CF" + s.confluenceMask + stopKind + ":" + str.tostring(stopTag, format.mintick) : na
     if s.side == 1
-        strategy.entry(LONG_ORDER, strategy.long, qty = s.quantity, limit = entryLimit, alert_message = nativeEntry, disable_alert = not fillAlerts or actualEntryAlerts)
+        strategy.entry(LONG_ORDER, strategy.long, qty = s.quantity, limit = entryLimit, comment = entryComment, alert_message = nativeEntry, disable_alert = not fillAlerts or actualEntryAlerts)
     else
-        strategy.entry(SHORT_ORDER, strategy.short, qty = s.quantity, limit = entryLimit, alert_message = nativeEntry, disable_alert = not fillAlerts or actualEntryAlerts)
+        strategy.entry(SHORT_ORDER, strategy.short, qty = s.quantity, limit = entryLimit, comment = entryComment, alert_message = nativeEntry, disable_alert = not fillAlerts or actualEntryAlerts)
     strategy.exit(BRACKET, from_entry = f_entryId(s.side), stop = s.absoluteStop, loss = s.relativeStopTicks, profit = profitTicks,
          comment_loss = "STOP_LOSS_FILLED", comment_profit = "TAKE_PROFIT_FILLED",
          alert_loss = stopMessage, alert_profit = profitMessage, disable_alert = not fillAlerts)
@@ -819,6 +1208,49 @@ varip string lastExit = ""
 varip string checkSize = "WAIT"
 varip string checkEfficiency = "WAIT"
 varip string lastImpulseFilter = "WAIT"
+
+float sweepPivotHigh = ta.pivothigh(high, sweepPivotLength, sweepPivotLength)
+float sweepPivotLow = ta.pivotlow(low, sweepPivotLength, sweepPivotLength)
+float sweepAtr = ta.atr(14)
+float targetPoolHigh = ta.pivothigh(high, poolLength, poolLength)
+float targetPoolLow = ta.pivotlow(low, poolLength, poolLength)
+float opposingSwingHigh = ta.pivothigh(high, obstacleLength, obstacleLength)
+float opposingSwingLow = ta.pivotlow(low, obstacleLength, obstacleLength)
+float bosPivotHigh = ta.pivothigh(high, bosPivotLength, bosPivotLength)
+float bosPivotLow = ta.pivotlow(low, bosPivotLength, bosPivotLength)
+[wickChartStamp, wickChartPrice, wickChartFast, wickChartSlow] = f_oneMinuteTrend()
+int wickDirection = na
+if confluenceActive and voteWick
+    if wickTrendOnChart or chartSeconds == 60
+        wickDirection := f_wickTrend(wickChartPrice, wickChartFast, wickChartSlow)
+    else if chartSeconds > 60
+        [stamps, prices, fast, slow] = request.security_lower_tf(syminfo.tickerid, "1", f_oneMinuteTrend())
+        if stamps.size() > 0 and stamps.last() == time_close
+            wickDirection := f_wickTrend(prices.last(), fast.last(), slow.last())
+    else
+        [stamp, price, fast, slow] = request.security(syminfo.tickerid, "1", f_prevOneMinuteTrend(), lookahead = barmerge.lookahead_on)
+        if stamp <= time
+            wickDirection := f_wickTrend(price, fast, slow)
+
+int structureA = na
+int structureB = na
+if confluenceActive and voteTrend
+    structureA := f_confirmedStructure(trendTfA, structureSecondsA, chartSeconds, trendPivotLength)
+    structureB := f_confirmedStructure(trendTfB, structureSecondsB, chartSeconds, trendPivotLength)
+
+varip SweepContext sweepContext = SweepContext.new()
+varip OpeningContext openingContext = OpeningContext.new()
+varip ConfluenceEvent sweepEvent = ConfluenceEvent.new()
+varip ConfluenceEvent wickEvent = ConfluenceEvent.new()
+varip ConfluenceEvent bosEvent = ConfluenceEvent.new()
+varip array<ConfluenceSwing> corridorPools = array.new<ConfluenceSwing>()
+varip array<ConfluenceSwing> corridorObstacles = array.new<ConfluenceSwing>()
+varip array<ConfluenceGap> corridorGaps = array.new<ConfluenceGap>()
+varip array<ConfluenceSwing> wickLevels = array.new<ConfluenceSwing>()
+varip array<ConfluenceSwing> bosSwings = array.new<ConfluenceSwing>()
+varip array<ConfluenceSwing> retiredBosSwings = array.new<ConfluenceSwing>()
+varip array<BosCandidate> bosCandidates = array.new<BosCandidate>()
+varip string lastConfluence = "WAIT"
 
 bool opened = strategy.position_size != 0 and seenPosition == 0
 bool closed = strategy.closedtrades > seenClosed
@@ -902,6 +1334,19 @@ Trade previousTrade = trade
 
 if decisionPass
     lastDecisionBar := bar_index
+    if confluenceActive
+        if voteSweep
+            sweepContext.updateSweep(sweepEvent, sweepPivotHigh, sweepPivotLow, sweepAtr)
+        if needsCorridor
+            f_updateCorridor(corridorPools, corridorObstacles, corridorGaps, targetPoolHigh, targetPoolLow, opposingSwingHigh, opposingSwingLow)
+        if voteWick
+            int wickRetestSide = f_updateWick(wickLevels, wickDirection)
+            if wickRetestSide != 0
+                wickEvent.record(wickRetestSide)
+        if needsOpening
+            openingContext.updateOpening(openingStart, openingEnd)
+        if voteBos
+            f_updateBos(bosSwings, retiredBosSwings, bosCandidates, bosEvent, bosPivotHigh, bosPivotLow)
     daily.roll(time_close)
     bool windowEnded = windowsEnabled and (f_windowEnded(time_close[1], time_close) or (not insideNext and (insideNow or insideNext[1])))
     bool wantsOrder = false
@@ -1045,13 +1490,61 @@ if decisionPass
             not bandsOk => na(bandDistance) or na(emaValue) ? "EMA bands unavailable" : "EMA band threshold failed"
             not vwapOk => na(vwapValue) ? "Session VWAP unavailable" : "VWAP direction failed"
             => NO_REASON
+        string confluenceRejection = NO_REASON
+        string orderRejection = NO_REASON
+        if reject == NO_REASON
+            int side = setup.side
+            float corridorTarget = na
+            if confluenceActive
+                int sweepReading = VOTE_OFF
+                int corridorReading = VOTE_OFF
+                int wickReading = VOTE_OFF
+                int openingReading = VOTE_OFF
+                int trendReading = VOTE_OFF
+                int bosReading = VOTE_OFF
+                if voteSweep
+                    bool sweepReady = not na(sweepContext.swingHigh) and not na(sweepContext.swingLow) and
+                         (side == 1 ? not na(sweepContext.priorHigh) : not na(sweepContext.priorLow))
+                    sweepReading := sweepEvent.vote(sweepReady, side, sweepWindowBars - 1)
+                if needsCorridor
+                    [reading, pool] = f_corridor(corridorPools, corridorObstacles, corridorGaps, side)
+                    corridorReading := voteCorridor ? reading : VOTE_OFF
+                    corridorTarget := pool
+                if voteWick
+                    wickReading := wickDirection == side ? wickEvent.vote(true, side, recentSignalBars) : na(wickDirection) ? VOTE_UNAVAILABLE : 0
+                if voteOpening
+                    openingReading := not openingContext.complete ? VOTE_UNAVAILABLE : openingContext.side == side ? 1 : 0
+                if voteTrend
+                    trendReading := na(structureA) or na(structureB) ? VOTE_UNAVAILABLE : structureA == side and structureB == side ? 1 : 0
+                if voteBos
+                    bosReading := bosEvent.vote(bosSwings.size() > 0 or bosEvent.side != 0, side, recentSignalBars)
+                int votes = math.max(sweepReading, 0) + math.max(corridorReading, 0) + math.max(wickReading, 0) +
+                     math.max(openingReading, 0) + math.max(trendReading, 0) + math.max(bosReading, 0)
+                setup.confluenceMask := f_voteMark(sweepReading) + f_voteMark(corridorReading) + f_voteMark(wickReading) +
+                     f_voteMark(openingReading) + f_voteMark(trendReading) + f_voteMark(bosReading)
+                lastConfluence := f_side(side) + " " + str.tostring(votes) + "/" + str.tostring(enabledVotes) + "  " + setup.confluenceMask
+                setupCounts.confluenceChecked += 1
+                if confluenceMode == FILTER and votes < minVotes
+                    confluenceRejection := "Confluence minimum not met"
+            if confluenceRejection == NO_REASON
+                orderRejection := setup.prepareOrder()
+                if confluenceMode == FILTER and orderRejection == NO_REASON and (corridorMinR > 0 or openingMinR > 0)
+                    float plannedStop = f_stopAt(side, setup.plannedEntry, setup.absoluteStop, setup.relativeStopTicks, syminfo.mintick)
+                    float risk = side * (setup.plannedEntry - plannedStop)
+                    if not f_hasRoom(side, setup.plannedEntry, corridorTarget, risk, corridorMinR)
+                        confluenceRejection := "Insufficient room to liquidity pool"
+                    else if openingMinR > 0 and not f_hasRoom(side, setup.plannedEntry, openingContext.openingTarget(side, setup.plannedEntry), risk, openingMinR)
+                        confluenceRejection := "Insufficient room to opening-range target"
+            if confluenceRejection != NO_REASON
+                setupCounts.confluenceBlocked += 1
+                reject := confluenceRejection
         if reject == NO_REASON
             if model == MODEL_B
                 setup.recoveryTime := time
                 setup.recoveryPrice := close
                 setupCounts.recoveries += 1
                 f_emit(f_side(setup.side) + "_RECOVERY_CONFIRMED", setup, time_close)
-            reject := setup.prepareOrder()
+            reject := orderRejection
             setup.sizingStatus := reject == NO_REASON ? "PASS" : "FAIL"
             if reject == NO_REASON
                 trade := Trade.new()
@@ -1065,7 +1558,7 @@ if decisionPass
             lastRejection := reject
             // A/C have exactly one signal candle; B may retry a blocked optional filter on a later recovery.
             bool retryRecovery = model == MODEL_B and dailyBlock == NO_REASON and
-                 (not signalWindowOk and not cancelAtWindowEnd or signalWindowOk and (not emaOk or not volumeOk or not bandsOk or not vwapOk))
+                 (not signalWindowOk and not cancelAtWindowEnd or signalWindowOk and (not emaOk or not volumeOk or not bandsOk or not vwapOk or confluenceRejection != NO_REASON))
             if not retryRecovery
                 setup.finish(setupCounts, CANCELLED, reject, bar_index, time_close)
 
@@ -1367,6 +1860,10 @@ if (showDashboard or showChecklist) and (barstate.islast or barstate.islastconfi
         row := f_row(dashboard, row, "Trades today / Net", str.tostring(daily.total) + " / " + f_format(daily.net))
         row := f_row(dashboard, row, "Daily restrictions", restriction == NO_REASON ? "CLEAR" : restriction, restriction == NO_REASON ? positiveColor : negativeColor)
         row := f_row(dashboard, row, "Last rejection", lastRejection == "" ? "—" : lastRejection)
+        if confluenceActive
+            row := f_row(dashboard, row, "Confluence · " + confluenceMode, lastConfluence)
+            row := f_row(dashboard, row, "Confluence checks L / S", f_counts(longCounts.confluenceChecked, shortCounts.confluenceChecked))
+            row := f_row(dashboard, row, "Confluence blocks L / S", f_counts(longCounts.confluenceBlocked, shortCounts.confluenceBlocked))
         if detailedDashboard
             row := f_row(dashboard, row, "Last exit", lastExit == "" ? "—" : lastExit)
             row := f_row(dashboard, row, "RESEARCH", "LONG / SHORT", positiveColor)
