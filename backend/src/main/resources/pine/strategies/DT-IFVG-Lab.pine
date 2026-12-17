@@ -1,0 +1,1313 @@
+//@version=6
+strategy("DT IFVG Strike Lab — Retest Stats", overlay = true, max_bars_back = 1000, max_boxes_count = 500, max_labels_count = 500,
+  initial_capital = 100000, currency = currency.USD, margin_long = 1, margin_short = 1, pyramiding = 100, close_entries_rule = "ANY",
+  commission_type = strategy.commission.cash_per_contract, commission_value = 0.015, slippage = 0,
+  process_orders_on_close = true, calc_on_order_fills = false, calc_on_every_tick = false)
+
+int flipBars = input.int(60, "Max bars from FVG to inversion", minval = 1, maxval = 500)
+int strikeBars = input.int(100, "Max bars from inversion to strike", minval = 1, maxval = 500)
+// Saved XAUUSD instance uses close strikes. Select Wick through for the former file default.
+string strikeMode = input.string("Close through", "Strike requires", options = ["Wick through", "Close through"])
+bool showDashboard = input.bool(true, "Show dashboard", group = "Dashboard")
+string dashboardCorner = input.string("Bottom right", "Dashboard position", options = ["Top left", "Top right", "Bottom left", "Bottom right"], group = "Dashboard")
+string dashPosition = switch dashboardCorner
+    "Top right" => position.top_right
+    "Bottom left" => position.bottom_left
+    "Bottom right" => position.bottom_right
+    => position.top_left
+float minFvgPct = input.float(0.04, "Minimum original FVG size (%)", minval = 0.0, maxval = 100.0, step = 0.001, group = "Size statistics")
+float bucketPct = input.float(0.01, "FVG size bucket (%)", minval = 0.0001, maxval = 10, step = 0.0001, group = "Size statistics")
+int reactionBars = input.int(3, "Rejection window (bars, includes touch bar)", minval = 1, maxval = 30, group = "First retest")
+bool showReactionLabels = input.bool(true, "Show first-retest labels", group = "First retest")
+int showBoxes = input.int(40, "Most recent zones to draw", minval = 0, maxval = 500)
+color bullColor = input.color(color.teal, "Bullish IFVG")
+color bearColor = input.color(color.orange, "Bearish IFVG")
+
+string flipMode = input.string("Close through", "Inversion requires", options = ["Close through", "Wick through"])
+int capacity = input.int(300, "Zone storage limit", minval = 10, maxval = 500)
+bool racePanel = input.bool(true, "Show race dashboard", group = "Dashboard")
+int binPage = input.int(0, "Height page (6 bins per page)", minval = 0, group = "Dashboard")
+string model = input.string("Confirmation", "Entry model", options = ["Confirmation", "Aggressive", "Midpoint"], group = "Race")
+bool confirm = model == "Confirmation"
+float reward = input.float(1.0, "Reward multiplier (R)", minval = 0.1, maxval = 20, step = 0.05, group = "Race", tooltip = "Gross target in original stop distances. Does not change size or the original stop.")
+bool multiTarget = input.bool(false, "Multi-target research mode", group = "Race", tooltip = "Track 0.5/1/1.5/2/2.5/3/4/5R to the original stop or deadline independently of actual exits.")
+bool useSwing = input.bool(false, "Use swing stop", group = "Race")
+int horizon = input.int(48, "Maximum bars", minval = 1, maxval = 500, group = "Race")
+bool sessionTimeout = input.bool(false, "Also end at session boundary", group = "Race")
+float atrMult = input.float(0.05, "Buffer × ATR", minval = 0, group = "Race")
+float spreadMult = input.float(1.5, "Buffer × spread", minval = 0, group = "Race")
+// CFD specifications differ. XAUUSD 1 MT lot = 100 oz, not necessarily one chart contract.
+// Pine strategy() requires constants. Sync Properties cash/contract/side to the displayed fee.
+// OANDA:XAUUSD PV = 1 USD per $1 move per oz. quantity() returns oz, 100 oz/lot.
+// $3/lot round trip / 100 oz / 2 sides = $0.015 per oz per side in Properties.
+// Spread and modeled slippage stay in sizing, grading and costr, outside native fees.
+float commission = input.float(3, "USD / lot round trip", minval = 0, group = "Costs")
+float lotValue = input.float(100, "USD / price point / lot", minval = 0.0001, group = "Costs")
+float spread = input.float(0.30, "Spread estimate (price)", minval = 0, group = "Costs")
+int slip = input.int(0, "Slippage ticks / side (estimate only)", minval = 0, group = "Costs")
+float cost = spread + commission / lotValue + 2 * slip * syminfo.mintick
+float fee = commission / lotValue * syminfo.pointvalue / 2
+
+string tzInput = input.string("America/New_York", "Session timezone (IANA or Exchange)", group = "Context")
+string tz = tzInput == "Exchange" ? syminfo.timezone : tzInput
+string asia = input.session("2000-0000", "Asia", group = "Context")
+string london = input.session("0200-0500", "London", group = "Context")
+string ny = input.session("0830-1100", "NY", group = "Context")
+bool manualNews = input.bool(false, "Tag daily news windows", group = "Context")
+string news1 = input.session("0825-0840", "News 1", group = "Context")
+string news2 = input.session("1355-1415", "News 2", group = "Context")
+int sweepBars = input.int(12, "Sweep recency", minval = 1, maxval = 500, group = "Context")
+int swingBars = input.int(10, "Trailing swing length", minval = 2, maxval = 200, group = "Context")
+float threshold = input.float(0.8, "Strong body / ATR (set training median)", minval = 0, group = "Context")
+int bestBin = input.int(4, "Preferred height bin index", minval = 0, group = "Context")
+bool silverOn = input.bool(true, "Use silver", group = "SMT")
+string silver = input.symbol("OANDA:XAGUSD", "Positive peer", group = "SMT")
+bool dollarOn = input.bool(true, "Use dollar", group = "SMT")
+string dollar = input.symbol("TVC:DXY", "Inverse peer", group = "SMT")
+
+// UNVALIDATED heuristic. Logistic mode uses these same inputs as raw log-odds coefficients.
+bool logistic = input.bool(false, "Logistic (replace weights before use)", group = "Grade")
+float intercept = input.float(0, "Logistic intercept", group = "Grade")
+int gradeA = input.int(60, "A threshold", minval = 0, maxval = 100, group = "Grade")
+int gradeB = input.int(40, "B threshold", minval = 0, maxval = 100, group = "Grade")
+bool hideC = input.bool(false, "Hide C zones", group = "Grade")
+float wAlign = input.float(20, "HTF aligned", group = "Grade")
+float wSweep = input.float(15, "Sweep", group = "Grade")
+float wSession = input.float(10, "London / NY", group = "Grade")
+float wStrong = input.float(15, "Strong body", group = "Grade")
+float wSize = input.float(10, "Preferred bin", group = "Grade")
+float wLocation = input.float(10, "Favourable half", group = "Grade")
+float wSmt = input.float(10, "SMT", group = "Grade")
+float wNested = input.float(10, "Nested", group = "Grade")
+float wAgainst = input.float(-20, "HTF against", group = "Grade")
+float wAsia = input.float(-10, "Asia", group = "Grade")
+
+float mlMin1 = input.float(0, "ML min probability RR1", minval = 0, maxval = 1, step = 0.001, group = "ML probabilities", tooltip = "Display only. Show the ML line when both probability minimums are met. Zero disables this minimum.")
+float mlMin2 = input.float(0, "ML min probability RR2", minval = 0, maxval = 1, step = 0.001, group = "ML probabilities", tooltip = "Display only. Zero disables this minimum.")
+string mlFilter = input.string("All", "ML grade filter", options = ["All", "A+B", "A"], group = "ML probabilities", tooltip = "Additional normal trade filter. Uses the nearer target (1R for rewards up to 1.5R, otherwise 2R). Unrestricted research and ML exports ignore this filter. Ranking only, unproven after costs.")
+bool gradeRR1 = reward <= 1.5
+
+bool trade = input.bool(true, "Trade mode", group = "Tester")
+bool mlExport = input.bool(false, "ML export mode", group = "Tester", tooltip = "All grades, no daily cap, one order per eligible zone. Use Confirmation for retest and rejection features. Opposite orders reverse the net position.")
+string mlSide = input.string("Both", "ML directions", options = ["Both", "Long", "Short"], group = "Tester", tooltip = "Run Long and Short separately for independent brackets across opposing trades.")
+bool labelReport = input.bool(false, "ML label report", group = "Tester", tooltip = "Companion XLSX only. Requires ML, one direction, Confirmation and multi-target research. Holds simulated rows until the path ends. Ignore this report's PnL.")
+string minimum = input.string("A", "Minimum grade", options = ["A", "B", "All"], group = "Tester")
+float budget = input.float(50, "Risk USD incl. estimated costs", minval = 0.01, group = "Tester")
+int dailyCap = input.int(3, "Max fills per day", minval = 1, group = "Tester")
+string filterSession = input.string("All", "Session filter", options = ["All", "London + NY", "Asia", "London", "NY"], group = "Tester")
+bool flatten = input.bool(false, "Flat at session end", group = "Tester")
+bool breakEven = input.bool(false, "Break even after +0.5R close", group = "Tester")
+bool partial = input.bool(false, "Half off at +0.5R", group = "Tester")
+bool sendFlip = input.bool(true, "Inversion", group = "Webhook")
+bool sendTouch = input.bool(true, "First retest", group = "Webhook")
+bool sendResult = input.bool(true, "Outcome / rejection / no fill / follow-ups", group = "Webhook")
+bool sendRepeat = input.bool(false, "Subsequent visits", group = "Webhook")
+
+// Five requests. Latch lookahead_off HTF results only on completed host/remote bars.
+// Daily high/low become prior-day levels only on the following trading day.
+[t1, c1, e1, h1, l1, prevH, prevL] = request.security(syminfo.tickerid, "60", [time_close, close, ta.ema(close, 20), high, low, high[2], low[2]], gaps = barmerge.gaps_on, lookahead = barmerge.lookahead_off)
+[t4, c4, e4] = request.security(syminfo.tickerid, "240", [time_close, close, ta.ema(close, 20)], gaps = barmerge.gaps_on, lookahead = barmerge.lookahead_off)
+[td, hd, ld] = request.security(syminfo.tickerid, "D", [time_close, high, low], gaps = barmerge.gaps_on, lookahead = barmerge.lookahead_off)
+peer() =>
+    [time, low, high, ta.lowest(low[1], swingBars), ta.highest(high[1], swingBars)]
+[ts, sl, sh, sLow, sHigh] = request.security(silver, timeframe.period, peer(), gaps = barmerge.gaps_on, lookahead = barmerge.lookahead_off, ignore_invalid_symbol = true)
+[tx, dl, dh, dLow, dHigh] = request.security(dollar, timeframe.period, peer(), gaps = barmerge.gaps_on, lookahead = barmerge.lookahead_off, ignore_invalid_symbol = true)
+type Gap
+    float lo
+    float hi
+    int born
+    bool bull
+var array<Gap> hourly = array.new<Gap>()
+var int trend1 = 0
+var int trend4 = 0
+var float pdh = na
+var float pdl = na
+if barstate.isconfirmed
+    if t1 <= time_close
+        trend1 := c1 > e1 ? 1 : c1 < e1 ? -1 : 0
+        int k = hourly.size() - 1
+        while k >= 0
+            Gap g = hourly.get(k)
+            if g.bull ? l1 <= g.lo : h1 >= g.hi
+                hourly.remove(k)
+            k -= 1
+        if l1 > prevH or h1 < prevL
+            hourly.push(Gap.new(l1 > prevH ? prevH : h1, l1 > prevH ? l1 : prevL, bar_index, l1 > prevH))
+            if hourly.size() > 40
+                hourly.shift()
+    if t4 <= time_close
+        trend4 := c4 > e4 ? 1 : c4 < e4 ? -1 : 0
+    if td[1] <= time
+        pdh := hd[1]
+        pdl := ld[1]
+
+sessionAt(int offset) =>
+    not na(time(timeframe.period, london, tz, bars_back = offset)) ? "London" : not na(time(timeframe.period, ny, tz, bars_back = offset)) ? "NY" : not na(time(timeframe.period, asia, tz, bars_back = offset)) ? "Asia" : "Other"
+string sess = sessionAt(0)
+string nextSess = sessionAt(-1)
+int dayId = year(time, tz) * 10000 + month(time, tz) * 100 + dayofmonth(time, tz)
+bool boundary = sess != nextSess or session.islastbar or (sess == "Other" and dayofmonth(time_close, tz) != dayofmonth(time, tz))
+bool news = manualNews and (not na(time(timeframe.period, news1, tz)) or not na(time(timeframe.period, news2, tz)))
+var int start = time
+var float sessHi = high
+var float sessLo = low
+bool reset = barstate.isfirst or sess != sess[1] or session.isfirstbar or (sess == "Other" and dayId != dayId[1])
+sessHi := reset ? high : math.max(sessHi, high)
+sessLo := reset ? low : math.min(sessLo, low)
+if reset
+    start := time
+float atr = ta.atr(14)
+float atrRank = ta.percentrank(atr, 500)
+// CFD tick volume measures activity, not centralized traded volume.
+float volRank = ta.percentrank(volume, 200)
+float path = math.sum(math.abs(ta.change(close)), 14)
+float efficiency = path > 0 ? math.abs(close - close[14]) / path : 0.0
+float swingLo = ta.lowest(low, swingBars)
+float swingHi = ta.highest(high, swingBars)
+swept(float level, bool up) =>
+    (up ? low < level and close > level : high > level and close < level) ? (up ? level - low : high - level) / atr : 0.0
+float sweepUp = math.max(swept(swingLo[1], true), swept(sessLo[1], true))
+float sweepDown = math.max(swept(swingHi[1], false), swept(sessHi[1], false))
+int sinceUp = ta.barssince(sweepUp > 0)
+int sinceDown = ta.barssince(sweepDown > 0)
+float depthUp = ta.valuewhen(sweepUp > 0, sweepUp, 0)
+float depthDown = ta.valuewhen(sweepDown > 0, sweepDown, 0)
+bool upGap = low > high[2]
+bool downGap = high < low[2]
+float body = math.abs(close - open)
+float span = math.max(high - low, syminfo.mintick)
+bool silverValid = silverOn and ts == time and not na(sLow) and not na(sHigh)
+bool dollarValid = dollarOn and tx == time and not na(dLow) and not na(dHigh)
+bool smtKnown = (silverOn or dollarOn) and (not silverOn or silverValid) and (not dollarOn or dollarValid)
+bool smtUp = low < swingLo[1] and ((silverValid and sl >= sLow) or (dollarValid and dh <= dHigh))
+bool smtDown = high > swingHi[1] and ((silverValid and sh <= sHigh) or (dollarValid and dl >= dLow))
+
+type Context
+    int stamp
+    string sessionName
+    int minutes
+    int htf
+    float dayPct
+    float sessionPct
+    float pdHigh
+    float pdLow
+    float sessHigh
+    float sessLow
+    string overlap
+    float heightAtr
+    bool nested
+    bool smt
+    bool known
+    float atrPct
+    string regime
+    bool newsFlag
+    float speed
+    int age
+    int priorTouches
+
+type Plan
+    float entry
+    float stop
+    float risk
+    float target
+    float swingDistance
+    float costR
+    int score
+    string grade
+    string reason
+    int stamp
+    Context features
+    string tags
+    float p1
+    float p2
+    string mlGrade
+
+// Timing 0 means no hit before the original stop or deadline, only after finalization.
+var array<float> levels = array.from(0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0)
+var array<string> keys = array.from("0_5R", "1R", "1_5R", "2R", "2_5R", "3R", "4R", "5R")
+var array<int> hits = array.new<int>(8, 0)
+var array<int> completed = array.new<int>(1, 0)
+
+type Research
+    array<int> times
+    float mfe = 0
+    float mae = 0
+    int stopBar = 0
+    int bars = 0
+    int collisions = 0
+    bool finished = false
+
+type Zone
+    float lo
+    float hi
+    int born
+    bool bull
+    box drawing = na
+    bool wickHit = false
+    bool closeHit = false
+    int firstTouch = na
+    int reactionState = 0 // 0 pending, 1 held, 2 touched/no rejection, 3 held/struck, 4 untouched timeout, 5 struck without overlap
+    label reactionTag = na
+    int id
+    int created
+    int bin
+    Context origin
+    Context touch
+    Plan plan
+    float sweep
+    float bodyRatio
+    float bodyAtr
+    float closePct
+    float volumePct
+    bool nested = false
+    int visits = 0
+    bool inside = false
+    float depth
+    float decisionDepth
+    float wickRatio
+    bool engulf = false
+    bool away = false
+    int barsInside = 0
+    int rejection
+    string state = "active"
+    bool closedVisit = false
+    int entryBar
+    int entryTime
+    string result = ""
+    float net
+    float mfe = 0
+    float mae = 0
+    int elapsed
+    bool ambiguous = false
+    bool done2 = false
+    bool hit2 = false
+    bool orderSignal = false
+    Research pathStats
+
+// A simultaneous gap inversion can create multiple orders. Encode the original
+// gap's Unix time in seconds in base 36 so a workbook join never needs row order.
+zoneKey(Zone z) =>
+    int stamp = int(z.id / 1000)
+    string key = ""
+    string alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
+    while stamp > 0
+        int digit = stamp % 36
+        key := str.substring(alphabet, digit, digit + 1) + key
+        stamp := int(stamp / 36)
+    key
+
+entryId(Zone z) =>
+    "IFVG" + str.tostring(z.id)
+
+finished(Zone z) =>
+    na(z.entryBar) or (z.result != "" and z.done2 and (not multiTarget or z.pathStats.finished))
+
+targetPrice(float price, int dir, float distance, float multiple) =>
+    float rounded = math.round_to_mintick(price + dir * multiple * distance)
+    dir * (rounded - price) > 0 ? rounded : math.round_to_mintick(price + dir * syminfo.mintick)
+
+
+var array<Gap> candidates = array.new<Gap>()
+var int archived = 0
+var array<Zone> waiting = array.new<Zone>()
+var array<Zone> visible = array.new<Zone>()
+var array<int> total = array.new<int>(2, 0)
+var array<int> struck = array.new<int>(2, 0)
+var array<int> expired = array.new<int>(2, 0)
+var map<int, int> observedBySize = map.new<int, int>()
+var map<int, int> wickBySize = map.new<int, int>()
+var map<int, int> closeBySize = map.new<int, int>()
+var int wickModeBin = na
+var int closeModeBin = na
+var int wickModeHits = 0
+var int closeModeHits = 0
+var array<int> held = array.new<int>(2, 0)
+var array<int> heldThenStruck = array.new<int>(2, 0)
+var array<int> noRejection = array.new<int>(2, 0)
+var array<int> neverTouched = array.new<int>(2, 0)
+var array<int> skippedZone = array.new<int>(2, 0)
+var int matured = 0
+var int maturedWick = 0
+var int maturedClose = 0
+var table dash = table.new(dashPosition, 4, 17, bgcolor = color.new(color.black, 10), border_width = 1)
+
+bump(array<int> counts, bool bull) =>
+    int idx = bull ? 0 : 1
+    counts.set(idx, counts.get(idx) + 1)
+
+dashRow(int row, string label, int bull, int bear) =>
+    table.cell(dash, 0, row, label, text_color = color.white)
+    table.cell(dash, 1, row, str.tostring(bull), text_color = color.white)
+    table.cell(dash, 2, row, str.tostring(bear), text_color = color.white)
+    table.cell(dash, 3, row, str.tostring(bull + bear), text_color = color.white)
+
+gapSizePct(float lo, float hi) =>
+    float basePrice = math.abs((hi + lo) / 2.0)
+    basePrice > 0 ? 100.0 * (hi - lo) / basePrice : na
+
+passesMinimum(float lo, float hi) =>
+    float pct = gapSizePct(lo, hi)
+    minFvgPct == 0.0 or (not na(pct) and pct + 0.0000000001 >= minFvgPct)
+
+addToBin(map<int, int> counts, int key) =>
+    int n = nz(counts.get(key)) + 1
+    counts.put(key, n)
+    n
+
+sizeRow(int row, string label, int key, int strikes, int totalStrikes) =>
+    int sample = na(key) ? 0 : nz(observedBySize.get(key))
+    string sizeBand = na(key) ? "n/a" : str.tostring(key * bucketPct, "0.####") + "%–<" + str.tostring((key + 1) * bucketPct, "0.####") + "%"
+    string inBin = sample > 0 ? str.tostring(100.0 * strikes / sample, "#.0") + "%" : "n/a"
+    table.cell(dash, 0, row, label, text_color = color.white)
+    table.cell(dash, 1, row, sizeBand, text_color = color.white)
+    table.cell(dash, 2, row, str.tostring(strikes) + "/" + str.tostring(totalStrikes), text_color = color.white)
+    table.cell(dash, 3, row, sample > 0 ? inBin + " (" + str.tostring(strikes) + "/" + str.tostring(sample) + ")" : "n/a", text_color = color.white)
+
+// Add one sample per resolved race. Each bucket advances its midpoint by
+// one observation on even counts. No rescan of history or future-defined bins.
+type Stats
+    array<float> returns
+    float net = 0
+    float first = 0
+    int wins = 0
+    float profit = 0
+    float loss = 0
+    float mfe = 0
+    float mae = 0
+    int ambiguities = 0
+    int toxic = 0
+    int timeouts = 0
+
+var map<int, Stats> groups = map.new<int, Stats>()
+var array<int> counts = array.new<int>(6, 0) // retest, repeat, no fill, 2R resolved, hit 2R, entered
+inc(int i) =>
+    counts.set(i, counts.get(i) + 1)
+
+record(int key, Zone z) =>
+    if not groups.contains(key)
+        groups.put(key, Stats.new(array.new<float>()))
+    Stats s = groups.get(key)
+    s.returns.push(z.net)
+    int n = s.returns.size()
+    if n % 2 == 0
+        s.first += s.returns.get(int(n / 2) - 1)
+    s.net += z.net
+    s.profit += math.max(0, z.net)
+    s.loss += math.max(0, -z.net)
+    s.wins += str.startswith(z.result, "WIN_") ? 1 : 0
+    s.timeouts += z.result == "TIMEOUT" ? 1 : 0
+    s.mfe += z.mfe
+    s.mae += z.mae
+    s.ambiguities += z.ambiguous ? 1 : 0
+    s.toxic += z.plan.costR > 0.1 ? 1 : 0
+
+aggregate(Zone z) =>
+    Context c = z.touch
+    record(0, z)
+    record(z.bull ? 1 : 2, z)
+    record(c.htf == 1 ? 3 : c.htf == -1 ? 4 : 5, z)
+    record(c.sessionName == "Asia" ? 6 : c.sessionName == "London" ? 7 : c.sessionName == "NY" ? 8 : 9, z)
+    record(z.sweep > 0 ? 10 : 11, z)
+    if not na(c.dayPct)
+        record(c.dayPct < 100.0/3 ? 12 : c.dayPct < 200.0/3 ? 13 : 14, z)
+    record(z.bodyAtr >= threshold ? 15 : 16, z)
+    record(c.smt ? 17 : c.known ? 18 : 19, z)
+    record(z.decisionDepth < 50 ? 20 : 21, z)
+    record(z.plan.grade == "A" ? 22 : z.plan.grade == "B" ? 23 : 24, z)
+    record(z.plan.costR > 0.1 ? 25 : 26, z)
+    record(100 + z.bin, z)
+
+pct(float mid, float lo, float hi) =>
+    hi > lo ? math.max(0, math.min(100, 100 * (mid - lo) / (hi - lo))) : na
+
+snapshot(Zone z) =>
+    float mid = (z.hi + z.lo) / 2
+    int dir = z.bull ? 1 : -1
+    string overlap = "none"
+    for g in hourly
+        if g.hi >= z.lo and g.lo <= z.hi
+            overlap := g.bull ? "H1_bull_FVG" : "H1_bear_FVG"
+    Context.new(time_close, sess, int((time - start) / 60000), trend1 == trend4 ? dir * trend1 : 0,
+      pct(mid, pdl, pdh), pct(mid, sessLo, sessHi), math.abs(mid - pdh) / atr, math.abs(mid - pdl) / atr,
+      math.abs(mid - sessHi) / atr, math.abs(mid - sessLo) / atr, overlap, (z.hi - z.lo) / atr, z.nested,
+      z.bull ? smtUp : smtDown, smtKnown, atrRank, efficiency < 0.25 ? "low" : efficiency < 0.5 ? "mid" : "high",
+      news, math.abs(close[3] - close) / (3 * atr), bar_index - z.born, z.visits)
+
+edge(Zone z) =>
+    model == "Midpoint" ? math.round_to_mintick((z.hi + z.lo) / 2) : z.bull ? z.hi : z.lo
+
+makePlan(Zone z, Context c, float entry) =>
+    int dir = z.bull ? 1 : -1
+    float pad = math.max(syminfo.mintick, math.ceil(math.max(atrMult * nz(atr), spreadMult * spread) / syminfo.mintick) * syminfo.mintick)
+    float far = (z.bull ? z.lo : z.hi) - dir * pad
+    float swing = (z.bull ? swingLo : swingHi) - dir * pad
+    float swingDist = dir * (entry - swing)
+    float stop = useSwing and swingDist >= syminfo.mintick ? swing : far
+    float risk = dir * (entry - stop)
+    float costR = risk > 0 ? cost / risk : na
+    bool good = z.bull ? c.dayPct < 50 : c.dayPct > 50
+    bool strong = z.bodyAtr >= threshold
+    bool active = c.sessionName == "London" or c.sessionName == "NY"
+    float raw = (c.htf == 1 ? wAlign : c.htf == -1 ? wAgainst : 0) + (z.sweep > 0 ? wSweep : 0) +
+      (active ? wSession : c.sessionName == "Asia" ? wAsia : 0) + (strong ? wStrong : 0) +
+      (z.bin == bestBin ? wSize : 0) + (good ? wLocation : 0) + (c.smt ? wSmt : 0) + (c.nested ? wNested : 0)
+    int score = math.round(logistic ? 100 / (1 + math.exp(-math.max(-60, math.min(60, intercept + raw)))) : math.max(0, math.min(100, raw)))
+    string grade = costR > 0.10 ? "C" : score >= gradeA ? "A" : score >= gradeB ? "B" : "C"
+    string reason = (costR > 0.10 ? " · toxic" : "") + (c.htf == 1 ? " · HTF+" : c.htf == -1 ? " · HTF−" : "") + (z.sweep > 0 ? " · sweep" : "") + (c.sessionName != "Other" ? " · " + c.sessionName : "")
+    if str.length(reason) < 14
+        reason += (strong ? " · impulse" : "") + (good ? " · location" : "") + (c.smt ? " · SMT" : "") + (c.nested ? " · nested" : "") + (z.bin == bestBin ? " · size" : "")
+    Plan.new(entry, math.round_to_mintick(stop), risk, targetPrice(entry, dir, risk, reward), swingDist > 0 ? swingDist : na, costR, score, grade, reason, time_close, c)
+
+bitText(bool flag) =>
+    flag ? "1" : "0"
+
+decimalText(float value, string mask = "0.00") =>
+    na(value) ? "NA" : str.tostring(value, mask)
+
+// DT IFVG ML model — trained 2016-2022, GradientBoosting 50 trees depth3, lr 0.05
+// Inputs f_* are the encoded context features; NA replaced by training medians (see config).
+// p = 1/(1+exp(-(init + lr*sum(trees))))  [sklearn GradientBoosting, log-loss]
+
+// ---- RR1 model: base rate 0.4756, init log-odds -0.097623 ----
+ml_score_rr1(float f_h, float f_hatr, float f_age, float f_htf, float f_pd, float f_swp, float f_disp, float f_dspatr, float f_vol, float f_nest, float f_depth, float f_rej, float f_eng, float f_smt, float f_atrp, float f_costr, float f_sessLondon, float f_sessOther) =>
+    float s = -0.097623
+    s += 0.05 * (f_hatr <= 1.695000 ? (f_hatr <= 0.935000 ? (f_atrp <= 0.055000 ? 1.056581 : 0.063950) : (f_sessOther <= 0.500000 ? 0.062370 : -0.193902)) : (f_h <= 0.114500 ? (f_hatr <= 2.660000 ? -0.031562 : -1.238734) : (f_depth <= 0.055000 ? -0.212820 : -0.793230)))
+    s += 0.05 * (f_hatr <= 1.155000 ? (f_dspatr <= 3.725000 ? (f_costr <= 0.116500 ? -0.110995 : 0.099872) : (f_hatr <= 0.960000 ? 1.831766 : -0.569364)) : (f_hatr <= 2.225000 ? (f_sessOther <= 0.500000 ? -0.004603 : -0.284033) : (f_swp <= 0.500000 ? -1.035385 : -0.252537)))
+    s += 0.05 * (f_costr <= 0.116500 ? (f_hatr <= 1.685000 ? (f_depth <= 0.045000 ? -0.662528 : -0.097033) : (f_disp <= 0.865000 ? -0.384895 : -1.378785)) : (f_hatr <= 1.045000 ? (f_costr <= 0.121500 ? 0.711950 : 0.102091) : (f_age <= 20.500000 ? -0.127470 : 0.505030)))
+    s += 0.05 * (f_hatr <= 1.685000 ? (f_hatr <= 0.935000 ? (f_atrp <= 0.035000 ? 1.162932 : 0.088107) : (f_hatr <= 1.615000 ? -0.096207 : 0.533107)) : (f_h <= 0.116500 ? (f_age <= 3.500000 ? -0.370960 : 0.740118) : (f_disp <= 0.815000 ? -0.483718 : -1.073291)))
+    s += 0.05 * (f_hatr <= 1.285000 ? (f_costr <= 0.116500 ? (f_disp <= 0.995000 ? -0.140849 : 1.387502) : (f_costr <= 0.119500 ? 0.842925 : 0.066294)) : (f_hatr <= 3.815000 ? (f_h <= 0.122500 ? -0.125468 : -0.420902) : (f_depth <= 0.025000 ? 2.275700 : -1.793786)))
+    s += 0.05 * (f_hatr <= 2.245000 ? (f_hatr <= 0.865000 ? (f_depth <= 0.835000 ? 0.134372 : -0.035964) : (f_costr <= 0.052500 ? -0.929221 : -0.062326)) : (f_age <= 29.500000 ? (f_rej <= 0.250000 ? -0.328107 : -1.040768) : (f_h <= 0.158000 ? 2.119128 : -0.755265)))
+    s += 0.05 * (f_hatr <= 1.685000 ? (f_hatr <= 0.935000 ? (f_atrp <= 0.045000 ? 0.986108 : 0.076322) : (f_sessOther <= 0.500000 ? 0.086164 : -0.161052)) : (f_h <= 0.122500 ? (f_age <= 3.500000 ? -0.304009 : 0.683580) : (f_disp <= 0.865000 ? -0.491260 : -1.174537)))
+    s += 0.05 * (f_hatr <= 0.935000 ? (f_costr <= 0.116500 ? (f_costr <= 0.094500 ? 0.100831 : -0.284722) : (f_costr <= 0.121500 ? 0.629330 : 0.110986)) : (f_h <= 0.168500 ? (f_hatr <= 2.785000 ? -0.059622 : -1.200513) : (f_atrp <= 0.090000 ? 1.481744 : -0.554397)))
+    s += 0.05 * (f_costr <= 0.116500 ? (f_hatr <= 1.285000 ? (f_nest <= 0.500000 ? 0.002237 : -0.363640) : (f_atrp <= 0.025000 ? 2.300830 : -0.416798)) : (f_dspatr <= 0.915000 ? (f_costr <= 0.118500 ? 1.076083 : -0.042527) : (f_depth <= 0.145000 ? -0.012360 : 0.188096)))
+    s += 0.05 * (f_h <= 0.122500 ? (f_dspatr <= 0.565000 ? (f_atrp <= 0.495000 ? -0.202786 : 0.013213) : (f_costr <= 0.250500 ? 0.063435 : 0.235864)) : (f_dspatr <= 0.155000 ? (f_sessOther <= 0.500000 ? -0.239369 : 2.211522) : (f_hatr <= 1.055000 ? -0.024528 : -0.388883)))
+    s += 0.05 * (f_costr <= 0.116500 ? (f_nest <= 0.500000 ? (f_costr <= 0.040500 ? -1.236154 : -0.060204) : (f_atrp <= 0.975000 ? -0.293616 : -0.914847)) : (f_costr <= 0.118500 ? (f_vol <= 0.875000 ? 1.342792 : 0.270716) : (f_age <= 35.500000 ? 0.033281 : 0.496181)))
+    s += 0.05 * (f_costr <= 0.116500 ? (f_hatr <= 1.345000 ? (f_dspatr <= 3.465000 ? -0.099262 : 1.188520) : (f_disp <= 0.855000 ? -0.277604 : -0.886721)) : (f_hatr <= 0.865000 ? (f_depth <= 0.645000 ? 0.186536 : -0.001026) : (f_depth <= 0.205000 ? -0.144417 : 0.060904)))
+    s += 0.05 * (f_hatr <= 2.245000 ? (f_costr <= 0.037500 ? (f_smt <= 0.500000 ? -1.276546 : 1.298557) : (f_hatr <= 0.935000 ? 0.060476 : -0.063989)) : (f_vol <= 0.985000 ? (f_dspatr <= 2.760000 ? -0.804424 : 2.122309) : (f_disp <= 0.830000 ? 1.970749 : -1.566334)))
+    s += 0.05 * (f_costr <= 0.116500 ? (f_hatr <= 1.685000 ? (f_hatr <= 1.595000 ? -0.128791 : 1.036427) : (f_atrp <= 0.025000 ? 1.473539 : -0.516527)) : (f_costr <= 0.118500 ? (f_dspatr <= 1.820000 ? 1.041554 : -1.332125) : (f_age <= 20.500000 ? 0.017426 : 0.325999)))
+    s += 0.05 * (f_costr <= 0.116500 ? (f_hatr <= 1.685000 ? (f_hatr <= 1.665000 ? -0.103951 : 1.651988) : (f_disp <= 0.865000 ? -0.288741 : -1.113941)) : (f_costr <= 0.118500 ? (f_vol <= 0.595000 ? 1.706203 : 0.493997) : (f_hatr <= 0.935000 ? 0.062242 : -0.068396)))
+    s += 0.05 * (f_h <= 0.154500 ? (f_hatr <= 2.245000 ? (f_disp <= 0.155000 ? 0.542336 : 0.032384) : (f_vol <= 0.685000 ? -0.812106 : 0.535630)) : (f_atrp <= 0.965000 ? (f_h <= 0.216500 ? -0.340997 : 0.254402) : (f_hatr <= 0.480000 ? 2.163984 : -1.001191)))
+    s += 0.05 * (f_hatr <= 0.945000 ? (f_atrp <= 0.055000 ? (f_rej <= 3.500000 ? 1.370846 : -0.588689) : (f_dspatr <= 2.135000 ? 0.034215 : 0.388616)) : (f_h <= 0.130500 ? (f_h <= 0.055500 ? -0.238745 : 0.045889) : (f_h <= 0.142500 ? -0.617649 : -0.186709)))
+    s += 0.05 * (f_hatr <= 1.045000 ? (f_vol <= 0.975000 ? (f_hatr <= 0.145000 ? -1.939291 : 0.100677) : (f_costr <= 0.064500 ? -0.825091 : -0.049178)) : (f_h <= 0.153500 ? (f_age <= 3.500000 ? -0.117761 : 0.191385) : (f_rej <= 0.950000 ? -0.552825 : -0.095244)))
+    s += 0.05 * (f_hatr <= 1.055000 ? (f_h <= 0.040500 ? (f_disp <= 0.265000 ? 2.063005 : -0.512356) : (f_depth <= 0.045000 ? -0.222636 : 0.060855)) : (f_vol <= 0.995000 ? (f_sessOther <= 0.500000 ? 0.066768 : -0.185312) : (f_atrp <= 0.985000 ? -0.408625 : -1.420356)))
+    s += 0.05 * (f_hatr <= 2.235000 ? (f_costr <= 0.041500 ? (f_hatr <= 2.195000 ? -0.915470 : 2.657750) : (f_age <= 35.500000 ? -0.009287 : 0.313444)) : (f_dspatr <= 1.065000 ? (f_costr <= 0.082000 ? -0.165914 : -1.035087) : (f_disp <= 0.785000 ? 0.729964 : -0.453185)))
+    s += 0.05 * (f_hatr <= 2.250000 ? (f_atrp <= 0.965000 ? (f_dspatr <= 0.505000 ? -0.090036 : 0.038672) : (f_h <= 0.041500 ? -1.220802 : -0.165844)) : (f_dspatr <= 1.195000 ? (f_vol <= 0.385000 ? -1.350906 : -0.389781) : (f_dspatr <= 1.425000 ? 0.943248 : -0.449276)))
+    s += 0.05 * (f_hatr <= 0.595000 ? (f_atrp <= 0.095000 ? (f_pd <= 0.775000 ? 1.978838 : -0.611627) : (f_pd <= 0.935000 ? 0.065948 : 0.341816)) : (f_hatr <= 0.635000 ? (f_pd <= 0.565000 ? -0.026490 : -0.569168) : (f_depth <= 0.045000 ? -0.178710 : 0.044772)))
+    s += 0.05 * (f_hatr <= 1.155000 ? (f_costr <= 0.037500 ? (f_smt <= 0.500000 ? -1.502624 : 2.188417) : (f_atrp <= 0.995000 ? 0.051953 : -0.230337)) : (f_age <= 3.500000 ? (f_sessOther <= 0.500000 ? -0.049255 : -0.272990) : (f_dspatr <= 1.055000 ? -0.207801 : 0.296555)))
+    s += 0.05 * (f_hatr <= 1.285000 ? (f_age <= 91.500000 ? (f_atrp <= 0.965000 ? 0.051629 : -0.154829) : (f_atrp <= 0.760000 ? -1.953795 : 0.083508)) : (f_dspatr <= 0.285000 ? (f_disp <= 0.355000 ? -0.277823 : -1.643901) : (f_depth <= 0.155000 ? -0.290052 : 0.044798)))
+    s += 0.05 * (f_hatr <= 2.245000 ? (f_costr <= 0.342000 ? (f_costr <= 0.331500 ? 0.001907 : 1.043541) : (f_vol <= 0.510000 ? -1.925822 : -1.990030)) : (f_dspatr <= 1.065000 ? (f_dspatr <= 0.345000 ? 0.264154 : -0.968303) : (f_disp <= 0.790000 ? 0.810935 : -0.580344)))
+    s += 0.05 * (f_h <= 0.154500 ? (f_depth <= 0.135000 ? (f_h <= 0.045500 ? 0.173096 : -0.159491) : (f_vol <= 0.475000 ? -0.078576 : 0.081800)) : (f_atrp <= 0.965000 ? (f_rej <= 2.150000 ? -0.293947 : 0.419986) : (f_hatr <= 0.475000 ? 2.022344 : -0.822722)))
+    s += 0.05 * (f_costr <= 0.116500 ? (f_depth <= 0.715000 ? (f_h <= 0.050500 ? 0.249619 : -0.262287) : (f_dspatr <= 1.195000 ? 0.379013 : -0.368988)) : (f_costr <= 0.118500 ? (f_dspatr <= 1.820000 ? 0.974113 : -1.144432) : (f_costr <= 0.326500 ? 0.020533 : 0.757065)))
+    s += 0.05 * (f_costr <= 0.060500 ? (f_atrp <= 0.100000 ? (f_h <= 0.158000 ? 1.910190 : 2.162405) : (f_age <= 53.500000 ? -0.446546 : 1.502829)) : (f_h <= 0.282500 ? (f_hatr <= 2.245000 ? 0.025274 : -0.466045) : (f_hatr <= 2.135000 ? -0.654683 : 2.555616)))
+    s += 0.05 * (f_hatr <= 0.755000 ? (f_hatr <= 0.695000 ? (f_hatr <= 0.595000 ? 0.080877 : -0.145595) : (f_dspatr <= 0.275000 ? 1.256542 : 0.240376)) : (f_depth <= 0.135000 ? (f_h <= 0.054500 ? -0.395784 : -0.117868) : (f_dspatr <= 0.375000 ? -0.274381 : 0.002348)))
+    s += 0.05 * (f_hatr <= 3.850000 ? (f_age <= 67.500000 ? (f_age <= 40.500000 ? -0.012771 : 0.483350) : (f_vol <= 0.795000 ? -1.263006 : 0.341933)) : (f_atrp <= 0.025000 ? (f_dspatr <= 0.755000 ? -1.474847 : 2.501924) : (f_sessLondon <= 0.500000 ? -1.478694 : -1.871676)))
+    s += 0.05 * (f_hatr <= 1.195000 ? (f_h <= 0.040500 ? (f_rej <= 1.250000 ? -0.045166 : -1.031445) : (f_age <= 96.500000 ? 0.029222 : -1.849917)) : (f_costr <= 0.325000 ? (f_dspatr <= 0.795000 ? -0.278700 : -0.057390) : (f_vol <= 0.380000 ? 2.159658 : 2.033425)))
+    s += 0.05 * (f_hatr <= 3.215000 ? (f_h <= 0.040500 ? (f_rej <= 2.150000 ? -0.114597 : -1.367615) : (f_costr <= 0.039500 ? -0.654547 : 0.022848)) : (f_atrp <= 0.025000 ? (f_rej <= 0.050000 ? 2.601313 : 2.329124) : (f_depth <= 0.025000 ? 0.356258 : -1.335236)))
+    s += 0.05 * (f_h <= 0.040500 ? (f_atrp <= 0.215000 ? (f_hatr <= 1.215000 ? -1.911378 : -0.501206) : (f_depth <= 0.535000 ? 0.375851 : -0.664926)) : (f_costr <= 0.115500 ? (f_nest <= 0.500000 ? -0.030657 : -0.326692) : (f_atrp <= 0.005000 ? -0.646394 : 0.048092)))
+    s += 0.05 * (f_vol <= 0.535000 ? (f_hatr <= 2.835000 ? (f_h <= 0.086500 ? -0.125775 : 0.143629) : (f_depth <= 0.025000 ? 0.611791 : -1.324579)) : (f_vol <= 0.765000 ? (f_age <= 58.500000 ? 0.154444 : -1.195355) : (f_hatr <= 1.695000 ? -0.000769 : -0.337497)))
+    s += 0.05 * (f_hatr <= 1.285000 ? (f_h <= 0.177500 ? (f_costr <= 0.063500 ? -0.466572 : 0.023664) : (f_atrp <= 0.995000 ? 0.757030 : -0.658189)) : (f_dspatr <= 0.285000 ? (f_h <= 0.106000 ? -1.119815 : 0.002673) : (f_costr <= 0.116500 ? -0.294607 : 0.008091)))
+    s += 0.05 * (f_hatr <= 0.475000 ? (f_dspatr <= 1.880000 ? (f_disp <= 0.645000 ? -0.038690 : 0.349532) : (f_age <= 5.500000 ? -1.134868 : 0.176470)) : (f_hatr <= 2.245000 ? (f_costr <= 0.036500 ? -0.995678 : -0.026975) : (f_dspatr <= 1.195000 ? -0.750953 : 0.066233)))
+    s += 0.05 * (f_disp <= 0.035000 ? (f_hatr <= 1.090000 ? (f_atrp <= 0.405000 ? -1.901080 : -1.996754) : (f_depth <= 0.190000 ? -1.748154 : -1.832371)) : (f_costr <= 0.116500 ? (f_depth <= 0.955000 ? -0.175835 : 0.166191) : (f_h <= 0.041500 ? -0.168643 : 0.052063)))
+    s += 0.05 * (f_dspatr <= 0.565000 ? (f_disp <= 0.205000 ? (f_sessLondon <= 0.500000 ? 0.404082 : -0.812534) : (f_vol <= 0.975000 ? -0.125639 : -0.611172)) : (f_age <= 35.500000 ? (f_vol <= 0.975000 ? 0.034668 : -0.121766) : (f_dspatr <= 1.510000 ? 0.663715 : -0.142011)))
+    s += 0.05 * (f_age <= 26.500000 ? (f_pd <= 0.785000 ? (f_pd <= 0.735000 ? -0.023641 : -0.335115) : (f_eng <= 0.500000 ? 0.026244 : 0.334666)) : (f_dspatr <= 0.170000 ? (f_hatr <= 0.625000 ? -1.987250 : -2.060084) : (f_age <= 57.500000 ? 0.476321 : 0.060434)))
+    s += 0.05 * (f_pd <= 0.015000 ? (f_atrp <= 0.755000 ? (f_vol <= 0.755000 ? -0.136921 : -0.763249) : (f_costr <= 0.079500 ? -0.514867 : 0.073058)) : (f_hatr <= 0.595000 ? (f_atrp <= 0.070000 ? 1.808700 : 0.105615) : (f_pd <= 0.025000 ? 0.845244 : -0.022307)))
+    s += 0.05 * (f_hatr <= 0.155000 ? (f_htf <= 0.000000 ? (f_dspatr <= 2.170000 ? -1.840895 : -1.862940) : (f_sessLondon <= 0.500000 ? -1.910795 : -1.922498)) : (f_costr <= 0.337000 ? (f_costr <= 0.326500 ? 0.007840 : 0.951324) : (f_rej <= 4.800000 ? -2.001190 : 1.933560)))
+    s += 0.05 * (f_h <= 0.040500 ? (f_vol <= 0.285000 ? (f_depth <= 0.025000 ? 2.031168 : -1.529339) : (f_disp <= 0.305000 ? 1.458676 : -0.403473)) : (f_swp <= 0.500000 ? (f_costr <= 0.106500 ? -0.319096 : -0.027445) : (f_hatr <= 0.435000 ? 0.328745 : 0.042106)))
+    s += 0.05 * (f_sessLondon <= 0.500000 ? (f_hatr <= 1.045000 ? (f_vol <= 0.835000 ? 0.086832 : -0.072653) : (f_costr <= 0.324500 ? -0.113503 : 2.037515)) : (f_disp <= 0.275000 ? (f_vol <= 0.885000 ? -1.005678 : 2.149288) : (f_nest <= 0.500000 ? 0.250671 : -0.178464)))
+    s += 0.05 * (f_atrp <= 0.065000 ? (f_h <= 0.067500 ? (f_hatr <= 1.015000 ? 0.644074 : -0.332626) : (f_costr <= 0.156000 ? 0.393680 : 1.613248)) : (f_hatr <= 0.155000 ? (f_dspatr <= 1.090000 ? -1.833577 : -1.779099) : (f_costr <= 0.116500 ? -0.102951 : 0.014855)))
+    s += 0.05 * (f_hatr <= 0.595000 ? (f_age <= 3.500000 ? (f_h <= 0.044500 ? -0.030447 : 0.231054) : (f_costr <= 0.221500 ? 0.037088 : -0.521719)) : (f_dspatr <= 0.525000 ? (f_hatr <= 0.695000 ? -0.575179 : -0.087163) : (f_depth <= 0.655000 ? -0.023038 : 0.150357)))
+    s += 0.05 * (f_pd <= 0.915000 ? (f_pd <= 0.895000 ? (f_dspatr <= 1.845000 ? -0.029359 : 0.192752) : (f_hatr <= 0.825000 ? 0.209675 : -0.926977)) : (f_rej <= 4.650000 ? (f_rej <= 4.250000 ? 0.143625 : 1.423657) : (f_depth <= 0.245000 ? -0.655484 : -0.033403)))
+    s += 0.05 * (f_costr <= 0.116500 ? (f_dspatr <= 0.235000 ? (f_atrp <= 0.605000 ? 1.603398 : 0.108154) : (f_costr <= 0.094500 ? -0.010815 : -0.224524)) : (f_costr <= 0.118500 ? (f_vol <= 0.875000 ? 1.215926 : -0.122080) : (f_costr <= 0.326500 ? 0.053049 : 0.694839)))
+    s += 0.05 * (f_atrp <= 0.005000 ? (f_htf <= -0.500000 ? (f_hatr <= 2.405000 ? 2.154843 : -1.463218) : (f_rej <= 9.700000 ? -1.567598 : 2.193731)) : (f_atrp <= 0.035000 ? (f_dspatr <= 0.345000 ? 2.133723 : 0.428438) : (f_costr <= 0.326500 ? 0.000126 : 0.621932)))
+    s += 0.05 * (f_hatr <= 0.285000 ? (f_pd <= 0.955000 ? (f_disp <= 0.520000 ? -1.148621 : 0.397190) : (f_dspatr <= 1.270000 ? 1.704638 : -0.545597)) : (f_dspatr <= 0.185000 ? (f_sessLondon <= 0.500000 ? 0.432273 : -0.942574) : (f_dspatr <= 0.565000 ? -0.115002 : 0.022437)))
+    s += 0.05 * (f_costr <= 0.342500 ? (f_dspatr <= 4.710000 ? (f_dspatr <= 4.375000 ? -0.011560 : -1.814178) : (f_pd <= 0.955000 ? 1.951877 : -1.952377)) : (f_vol <= 0.510000 ? (f_costr <= 0.347500 ? -1.859585 : -1.808391) : (f_atrp <= 0.855000 ? -1.947610 : -1.889164)))
+    1.0 / (1.0 + math.exp(-s))
+
+// ---- RR2 model: base rate 0.2765, init log-odds -0.961973 ----
+ml_score_rr2(float f_h, float f_hatr, float f_age, float f_htf, float f_pd, float f_swp, float f_disp, float f_dspatr, float f_vol, float f_nest, float f_depth, float f_rej, float f_eng, float f_smt, float f_atrp, float f_costr, float f_dirS, float f_sessLondon, float f_sessNY, float f_sessOther) =>
+    float s = -0.961973
+    s += 0.05 * (f_hatr <= 0.935000 ? (f_costr <= 0.116500 ? (f_hatr <= 0.785000 ? 0.031639 : -0.599164) : (f_costr <= 0.119500 ? 1.217338 : 0.180893)) : (f_h <= 0.114500 ? (f_hatr <= 2.445000 ? -0.127686 : -1.119033) : (f_hatr <= 1.375000 ? -0.158609 : -0.740963)))
+    s += 0.05 * (f_hatr <= 0.935000 ? (f_hatr <= 0.595000 ? (f_hatr <= 0.305000 ? 0.702762 : 0.246639) : (f_hatr <= 0.635000 ? -0.298882 : 0.101976)) : (f_hatr <= 2.445000 ? (f_atrp <= 0.305000 ? 0.017134 : -0.261231) : (f_dspatr <= 3.110000 ? -0.991296 : 3.715622)))
+    s += 0.05 * (f_hatr <= 1.165000 ? (f_costr <= 0.116500 ? (f_costr <= 0.098500 ? -0.028134 : -0.338853) : (f_hatr <= 0.595000 ? 0.326558 : 0.084109)) : (f_h <= 0.114500 ? (f_pd <= 0.355000 ? -0.419215 : -0.055957) : (f_vol <= 0.035000 ? 3.713296 : -0.639310)))
+    s += 0.05 * (f_hatr <= 0.935000 ? (f_costr <= 0.116500 ? (f_h <= 0.170500 ? -0.164316 : 1.018094) : (f_costr <= 0.124500 ? 0.678735 : 0.150678)) : (f_hatr <= 2.045000 ? (f_vol <= 0.045000 ? 0.918166 : -0.200816) : (f_atrp <= 0.035000 ? 0.445969 : -0.820623)))
+    s += 0.05 * (f_hatr <= 1.165000 ? (f_rej <= 0.550000 ? (f_costr <= 0.117500 ? -0.256978 : 0.036697) : (f_disp <= 0.855000 ? 0.083532 : 0.489477)) : (f_h <= 0.114500 ? (f_h <= 0.110500 ? -0.191929 : 0.919853) : (f_dspatr <= 0.205000 ? 0.756840 : -0.651419)))
+    s += 0.05 * (f_hatr <= 0.785000 ? (f_dspatr <= 0.635000 ? (f_disp <= 0.465000 ? 0.188909 : -0.237139) : (f_pd <= 0.045000 ? -0.009809 : 0.314104)) : (f_hatr <= 2.115000 ? (f_age <= 7.500000 ? -0.188604 : 0.146336) : (f_age <= 79.500000 ? -0.789235 : 3.960428)))
+    s += 0.05 * (f_hatr <= 0.935000 ? (f_costr <= 0.116500 ? (f_costr <= 0.097500 ? 0.034244 : -0.313721) : (f_hatr <= 0.925000 ? 0.159088 : 1.006986)) : (f_hatr <= 2.245000 ? (f_vol <= 0.125000 ? 0.399561 : -0.202737) : (f_dspatr <= 3.295000 ? -0.855854 : 3.769638)))
+    s += 0.05 * (f_hatr <= 0.935000 ? (f_costr <= 0.117500 ? (f_dspatr <= 2.165000 ? -0.177725 : 0.568605) : (f_dspatr <= 4.015000 ? 0.184641 : 2.214996)) : (f_h <= 0.126500 ? (f_dspatr <= 0.505000 ? -0.354094 : -0.077375) : (f_hatr <= 1.695000 ? -0.282232 : -0.753689)))
+    s += 0.05 * (f_h <= 0.114500 ? (f_hatr <= 0.595000 ? (f_h <= 0.102500 ? 0.174847 : 1.222079) : (f_dspatr <= 0.635000 ? -0.158506 : 0.069519)) : (f_hatr <= 1.375000 ? (f_vol <= 0.265000 ? 1.291362 : -0.181786) : (f_dspatr <= 2.515000 ? -0.697298 : 1.023624)))
+    s += 0.05 * (f_h <= 0.114500 ? (f_hatr <= 0.785000 ? (f_pd <= 0.015000 ? -0.107886 : 0.191250) : (f_pd <= 0.335000 ? -0.208646 : 0.075827)) : (f_hatr <= 1.145000 ? (f_vol <= 0.270000 ? 1.367779 : -0.088886) : (f_age <= 83.000000 ? -0.523607 : 3.477260)))
+    s += 0.05 * (f_hatr <= 0.775000 ? (f_depth <= 0.645000 ? (f_hatr <= 0.305000 ? 1.255728 : 0.175757) : (f_vol <= 0.295000 ? -0.521416 : 0.054603)) : (f_hatr <= 2.045000 ? (f_atrp <= 0.155000 ? 0.217336 : -0.109969) : (f_atrp <= 0.035000 ? 0.792146 : -0.656567)))
+    s += 0.05 * (f_hatr <= 1.165000 ? (f_costr <= 0.055500 ? (f_sessOther <= 0.500000 ? -0.441718 : -1.245505) : (f_h <= 0.255000 ? 0.082705 : 3.457666)) : (f_vol <= 0.375000 ? (f_dspatr <= 1.910000 ? 0.063644 : 3.725697) : (f_depth <= 0.125000 ? -0.571558 : -0.151456)))
+    s += 0.05 * (f_hatr <= 0.935000 ? (f_rej <= 0.550000 ? (f_depth <= 0.675000 ? 0.131296 : -0.228148) : (f_disp <= 0.845000 ? 0.077539 : 0.399515)) : (f_costr <= 0.077500 ? (f_disp <= 0.555000 ? -1.210318 : -0.492011) : (f_hatr <= 2.445000 ? -0.098217 : -0.956227)))
+    s += 0.05 * (f_hatr <= 1.165000 ? (f_hatr <= 0.595000 ? (f_costr <= 0.041000 ? -1.385557 : 0.194120) : (f_dspatr <= 0.065000 ? 2.275984 : 0.000296)) : (f_h <= 0.114500 ? (f_h <= 0.106500 ? -0.164678 : 0.654842) : (f_dspatr <= 0.095000 ? 1.760640 : -0.507033)))
+    s += 0.05 * (f_hatr <= 0.765000 ? (f_costr <= 0.109500 ? (f_h <= 0.169500 ? -0.227877 : 0.934555) : (f_pd <= 0.345000 ? 0.262164 : 0.082986)) : (f_vol <= 0.125000 ? (f_age <= 19.500000 ? 0.148805 : 1.881644) : (f_hatr <= 1.695000 ? -0.112249 : -0.422148)))
+    s += 0.05 * (f_hatr <= 0.525000 ? (f_dirS <= 0.500000 ? (f_hatr <= 0.235000 ? 1.602870 : -0.001285) : (f_pd <= 0.795000 ? 0.161412 : 0.651519)) : (f_atrp <= 0.165000 ? (f_hatr <= 1.015000 ? 0.610236 : 0.009428) : (f_costr <= 0.177500 ? -0.180024 : 0.018533)))
+    s += 0.05 * (f_hatr <= 0.945000 ? (f_disp <= 0.855000 ? (f_dspatr <= 2.225000 ? 0.030576 : 0.771168) : (f_h <= 0.052500 ? 0.496338 : 0.002651)) : (f_pd <= 0.355000 ? (f_rej <= 0.950000 ? -0.439139 : -0.077995) : (f_age <= 40.500000 ? -0.076911 : 0.859499)))
+    s += 0.05 * (f_hatr <= 1.175000 ? (f_rej <= 1.550000 ? (f_dspatr <= 0.035000 ? 2.472822 : 0.008358) : (f_swp <= 0.500000 ? -0.039983 : 0.320688)) : (f_h <= 0.114500 ? (f_dspatr <= 0.285000 ? -0.749770 : -0.011257) : (f_age <= 83.000000 ? -0.463303 : 3.099729)))
+    s += 0.05 * (f_hatr <= 0.945000 ? (f_costr <= 0.116500 ? (f_h <= 0.198500 ? -0.176554 : 1.015986) : (f_costr <= 0.119500 ? 0.843157 : 0.095018)) : (f_costr <= 0.079500 ? (f_vol <= 0.275000 ? 1.055645 : -0.590723) : (f_h <= 0.055500 ? -0.251969 : -0.026057)))
+    s += 0.05 * (f_hatr <= 1.175000 ? (f_dspatr <= 4.710000 ? (f_costr <= 0.041500 ? -1.036318 : 0.035824) : (f_dspatr <= 6.055000 ? 3.148785 : -1.506174)) : (f_atrp <= 0.075000 ? (f_depth <= 0.830000 ? 0.046483 : 2.914786) : (f_age <= 44.500000 ? -0.252622 : 0.591975)))
+    s += 0.05 * (f_hatr <= 2.125000 ? (f_sessLondon <= 0.500000 ? (f_costr <= 0.116500 ? -0.178583 : 0.026291) : (f_costr <= 0.237500 ? 0.311423 : -0.196618)) : (f_dspatr <= 3.110000 ? (f_dspatr <= 0.160000 ? 2.543087 : -0.707566) : (f_age <= 33.500000 ? 3.429917 : 4.096640)))
+    s += 0.05 * (f_hatr <= 0.595000 ? (f_h <= 0.043500 ? (f_costr <= 0.265000 ? -0.268432 : 0.665077) : (f_htf <= 0.500000 ? 0.375703 : 0.075680)) : (f_hatr <= 0.635000 ? (f_costr <= 0.257500 ? -0.501152 : 0.636521) : (f_age <= 39.500000 ? -0.002629 : 0.483571)))
+    s += 0.05 * (f_hatr <= 1.165000 ? (f_dspatr <= 0.135000 ? (f_disp <= 0.205000 ? 1.306361 : -0.512028) : (f_hatr <= 0.595000 ? 0.154336 : 0.011082)) : (f_smt <= 0.500000 ? (f_rej <= 7.400000 ? -0.254109 : 0.246326) : (f_vol <= 0.535000 ? 1.227680 : -0.031060)))
+    s += 0.05 * (f_h <= 0.114500 ? (f_dspatr <= 0.025000 ? (f_disp <= 0.060000 ? 2.991904 : 2.599520) : (f_disp <= 0.845000 ? -0.022756 : 0.109454)) : (f_hatr <= 1.375000 ? (f_atrp <= 0.815000 ? 0.332043 : -0.221914) : (f_dspatr <= 0.100000 ? 2.505551 : -0.556304)))
+    s += 0.05 * (f_costr <= 0.053500 ? (f_rej <= 4.050000 ? (f_disp <= 0.905000 ? -0.830704 : 0.321608) : (f_rej <= 4.800000 ? 4.648388 : -0.127647)) : (f_hatr <= 0.595000 ? (f_h <= 0.043500 ? -0.140966 : 0.187173) : (f_hatr <= 0.635000 ? -0.333881 : -0.012961)))
+    s += 0.05 * (f_hatr <= 0.785000 ? (f_disp <= 0.975000 ? (f_vol <= 0.995000 ? 0.028840 : 0.413436) : (f_dspatr <= 1.780000 ? 0.923639 : -0.386437)) : (f_costr <= 0.194500 ? (f_vol <= 0.825000 ? -0.067853 : -0.319876) : (f_h <= 0.055500 ? -0.097632 : 0.265107)))
+    s += 0.05 * (f_hatr <= 0.945000 ? (f_costr <= 0.116500 ? (f_h <= 0.198500 ? -0.187728 : 1.297765) : (f_h <= 0.082500 ? 0.076786 : 0.396362)) : (f_vol <= 0.155000 ? (f_age <= 37.500000 ? 0.117716 : 2.353743) : (f_h <= 0.052500 ? -0.372851 : -0.111012)))
+    s += 0.05 * (f_hatr <= 1.695000 ? (f_hatr <= 0.305000 ? (f_depth <= 0.515000 ? 1.052084 : -0.047833) : (f_sessLondon <= 0.500000 ? -0.028344 : 0.173841)) : (f_atrp <= 0.035000 ? (f_pd <= 0.770000 ? 1.459574 : -0.803022) : (f_disp <= 0.105000 ? 2.232902 : -0.429562)))
+    s += 0.05 * (f_hatr <= 0.755000 ? (f_dspatr <= 0.795000 ? (f_vol <= 0.995000 ? -0.053387 : 1.110250) : (f_atrp <= 0.245000 ? 0.786611 : 0.160227)) : (f_atrp <= 0.725000 ? (f_atrp <= 0.685000 ? -0.043986 : 0.413740) : (f_sessNY <= 0.500000 ? -0.338393 : -0.030098)))
+    s += 0.05 * (f_rej <= 0.050000 ? (f_atrp <= 0.115000 ? (f_depth <= 0.790000 ? -0.121959 : 1.590883) : (f_disp <= 0.965000 ? -0.261242 : -1.011750)) : (f_hatr <= 2.295000 ? (f_hatr <= 0.295000 ? 0.462011 : 0.007818) : (f_dspatr <= 0.340000 ? 1.988370 : -0.845996)))
+    s += 0.05 * (f_hatr <= 1.195000 ? (f_costr <= 0.326500 ? (f_h <= 0.040500 ? -0.491601 : 0.037481) : (f_dspatr <= 0.450000 ? -1.407453 : 1.135448)) : (f_htf <= -0.500000 ? (f_rej <= 1.650000 ? -0.496706 : -0.026367) : (f_costr <= 0.312500 ? -0.075142 : 2.049221)))
+    s += 0.05 * (f_hatr <= 1.165000 ? (f_dspatr <= 0.135000 ? (f_hatr <= 0.580000 ? -0.576769 : 1.278631) : (f_costr <= 0.041500 ? -1.143752 : 0.044875)) : (f_pd <= 0.355000 ? (f_htf <= 0.500000 ? -0.435698 : -0.007777) : (f_costr <= 0.222500 ? 0.078896 : -0.485732)))
+    s += 0.05 * (f_rej <= 0.550000 ? (f_costr <= 0.327500 ? (f_h <= 0.120500 ? -0.032902 : -0.443925) : (f_age <= 1.500000 ? -0.428047 : 2.793781)) : (f_depth <= 0.195000 ? (f_dspatr <= 2.855000 ? -0.125582 : 1.872274) : (f_disp <= 0.835000 ? 0.093334 : 0.366984)))
+    s += 0.05 * (f_hatr <= 0.755000 ? (f_disp <= 0.985000 ? (f_rej <= 0.250000 ? -0.140226 : 0.100361) : (f_age <= 3.500000 ? 1.172845 : -0.420194)) : (f_h <= 0.055500 ? (f_costr <= 0.316500 ? -0.249323 : 0.565281) : (f_vol <= 0.125000 ? 0.523827 : -0.062021)))
+    s += 0.05 * (f_hatr <= 1.165000 ? (f_atrp <= 0.165000 ? (f_h <= 0.040500 ? -1.409458 : 0.409074) : (f_disp <= 0.975000 ? 0.016067 : 0.394197)) : (f_disp <= 0.475000 ? (f_atrp <= 0.035000 ? 1.489678 : -0.564438) : (f_vol <= 0.295000 ? 0.221188 : -0.160929)))
+    s += 0.05 * (f_hatr <= 2.315000 ? (f_dspatr <= 0.135000 ? (f_hatr <= 1.065000 ? 0.848486 : -0.084241) : (f_disp <= 0.105000 ? 3.254894 : 0.004146)) : (f_dspatr <= 3.110000 ? (f_depth <= 0.025000 ? 0.324369 : -0.839887) : 3.887204))
+    s += 0.05 * (f_hatr <= 0.775000 ? (f_dspatr <= 0.635000 ? (f_dspatr <= 0.335000 ? 0.248614 : -0.213183) : (f_costr <= 0.329500 ? 0.120668 : 1.691160)) : (f_pd <= 0.455000 ? (f_vol <= 0.745000 ? -0.050102 : -0.348640) : (f_dspatr <= 0.415000 ? -0.239492 : 0.052883)))
+    s += 0.05 * (f_dspatr <= 0.635000 ? (f_dspatr <= 0.185000 ? (f_h <= 0.163000 ? 0.139819 : 2.037908) : (f_atrp <= 0.155000 ? 0.183860 : -0.192138)) : (f_costr <= 0.275500 ? (f_rej <= 1.550000 ? -0.001544 : 0.165811) : (f_costr <= 0.316500 ? -0.364613 : 0.458518)))
+    s += 0.05 * (f_costr <= 0.116500 ? (f_hatr <= 0.355000 ? (f_costr <= 0.109500 ? 0.510300 : -1.039469) : (f_dspatr <= 0.145000 ? 1.002138 : -0.210696)) : (f_hatr <= 0.945000 ? (f_depth <= 0.645000 ? 0.166312 : -0.010884) : (f_vol <= 0.115000 ? 0.347726 : -0.072715)))
+    s += 0.05 * (f_rej <= 0.550000 ? (f_h <= 0.057500 ? (f_dspatr <= 0.105000 ? 1.467948 : -0.204127) : (f_vol <= 0.355000 ? 0.515554 : -0.039270)) : (f_depth <= 0.195000 ? (f_hatr <= 0.575000 ? 0.249534 : -0.124423) : (f_pd <= 0.015000 ? -0.107657 : 0.161882)))
+    s += 0.05 * (f_hatr <= 2.445000 ? (f_dspatr <= 0.365000 ? (f_dspatr <= 0.335000 ? -0.077465 : -0.728545) : (f_rej <= 9.150000 ? 0.016380 : 0.275793)) : (f_atrp <= 0.800000 ? (f_dspatr <= 3.110000 ? -1.074000 : 3.384431) : (f_atrp <= 0.845000 ? 2.512673 : -0.565142)))
+    s += 0.05 * (f_h <= 0.040500 ? (f_costr <= 0.333000 ? (f_disp <= 0.295000 ? 1.299161 : -0.749069) : (f_rej <= 5.400000 ? 2.971171 : -1.431069)) : (f_costr <= 0.059500 ? (f_h <= 0.049500 ? 1.169165 : -0.494655) : (f_hatr <= 0.525000 ? 0.158546 : 0.000140)))
+    s += 0.05 * (f_sessLondon <= 0.500000 ? (f_pd <= 0.045000 ? (f_vol <= 0.935000 ? -0.063775 : -0.456531) : (f_rej <= 1.550000 ? -0.044708 : 0.091963)) : (f_depth <= 0.035000 ? (f_dspatr <= 2.260000 ? -0.895999 : 3.927485) : (f_costr <= 0.307000 ? 0.274959 : -1.103892)))
+    s += 0.05 * (f_atrp <= 0.165000 ? (f_h <= 0.066500 ? (f_depth <= 0.475000 ? -0.100814 : 0.519737) : (f_costr <= 0.155500 ? 0.158227 : 1.344405)) : (f_costr <= 0.179500 ? (f_h <= 0.080500 ? -0.163564 : 0.002488) : (f_h <= 0.107000 ? 0.029246 : 3.618842)))
+    s += 0.05 * (f_depth <= 0.145000 ? (f_dspatr <= 3.845000 ? (f_hatr <= 0.335000 ? 0.693094 : -0.131120) : (f_depth <= 0.030000 ? -1.431000 : 3.190219)) : (f_rej <= 0.550000 ? (f_disp <= 0.965000 ? -0.001754 : -0.515786) : (f_swp <= 0.500000 ? -0.025646 : 0.222469)))
+    s += 0.05 * (f_dspatr <= 2.435000 ? (f_sessLondon <= 0.500000 ? (f_h <= 0.337000 ? -0.032740 : -1.199304) : (f_depth <= 0.035000 ? -0.478509 : 0.189632)) : (f_rej <= 4.150000 ? (f_dspatr <= 2.975000 ? 0.399788 : -0.392015) : (f_disp <= 0.935000 ? 1.894434 : -0.186320)))
+    s += 0.05 * (f_costr <= 0.161500 ? (f_vol <= 0.045000 ? (f_htf <= -0.500000 ? 1.814725 : -0.399155) : (f_hatr <= 0.305000 ? 0.463211 : -0.112184)) : (f_disp <= 0.155000 ? (f_sessLondon <= 0.500000 ? 1.181144 : -1.433271) : (f_age <= 66.500000 ? 0.065569 : -0.638983)))
+    s += 0.05 * (f_sessLondon <= 0.500000 ? (f_atrp <= 0.035000 ? (f_disp <= 0.290000 ? 3.149016 : 0.284275) : (f_pd <= 0.045000 ? -0.172707 : -0.006648)) : (f_hatr <= 1.725000 ? (f_atrp <= 0.315000 ? 0.759644 : 0.165998) : (f_age <= 91.500000 ? -0.812087 : 3.433990)))
+    s += 0.05 * (f_hatr <= 0.305000 ? (f_rej <= 4.600000 ? (f_dspatr <= 1.150000 ? 0.840724 : -0.140719) : (f_nest <= 0.500000 ? -1.289897 : 1.854552)) : (f_costr <= 0.116500 ? (f_eng <= 0.500000 ? -0.043217 : -0.393651) : (f_dspatr <= 2.965000 ? 0.040735 : -0.748237)))
+    s += 0.05 * (f_hatr <= 2.215000 ? (f_sessLondon <= 0.500000 ? (f_costr <= 0.080500 ? -0.278835 : -0.026152) : (f_rej <= 0.650000 ? -0.072327 : 0.273022)) : (f_h <= 0.045000 ? 3.791122 : (f_h <= 0.092500 ? -1.245622 : -0.378414)))
+    1.0 / (1.0 + math.exp(-s))
+
+// Format each continuous input once, at the exact precision used for training.
+// Missing tags stay NA in the export. Only the scorer receives the medians.
+scorePlan(Zone z) =>
+    Plan p = z.plan
+    bool touched = not na(z.touch)
+    Context c = touched ? z.touch : p.features
+    string h = decimalText(gapSizePct(z.lo, z.hi), "0.000")
+    string hatr = decimalText(z.origin.heightAtr)
+    string pd = decimalText(c.dayPct / 100)
+    string disp = decimalText(z.bodyRatio)
+    string dspatr = decimalText(z.bodyAtr)
+    string vol = decimalText(z.volumePct / 100)
+    string depth = decimalText(z.depth / 100)
+    string rej = decimalText(math.min(9.9, z.wickRatio), "0.0")
+    string atrp = decimalText(c.atrPct / 100)
+    string costr = decimalText(p.costR, "0.000")
+    bool hasSmt = touched and c.known
+    p.tags := "|dir=" + (z.bull ? "L" : "S") + "|h=" + h + "|hatr=" + hatr +
+      "|age=" + (touched ? str.tostring(c.age) : "NA") + "|sess=" + c.sessionName +
+      "|htf=" + str.tostring(c.htf) + "|pd=" + pd + "|swp=" + bitText(z.sweep > 0) +
+      "|disp=" + disp + "|dspatr=" + dspatr + "|vol=" + vol + "|nest=" + bitText(c.nested) +
+      "|depth=" + depth + "|rej=" + rej + "|eng=" + (na(z.rejection) ? "NA" : bitText(z.engulf)) +
+      "|smt=" + (hasSmt ? bitText(c.smt) : "NA") + "|atrp=" + atrp + "|costr=" + costr
+    float f_h = nz(str.tonumber(h), 0.061)
+    float f_hatr = nz(str.tonumber(hatr), 0.84)
+    float f_age = touched ? nz(c.age, 1) : 1
+    float f_htf = nz(c.htf, 0)
+    float f_pd = nz(str.tonumber(pd), 0.52)
+    float f_swp = na(z.sweep) ? 1 : z.sweep > 0 ? 1 : 0
+    float f_disp = nz(str.tonumber(disp), 0.72)
+    float f_dspatr = nz(str.tonumber(dspatr), 0.88)
+    float f_vol = nz(str.tonumber(vol), 0.74)
+    float f_nest = c.nested ? 1 : 0
+    float f_depth = nz(str.tonumber(depth), 0.34)
+    float f_rej = nz(str.tonumber(rej), 0.7)
+    float f_eng = not na(z.rejection) and z.engulf ? 1 : 0
+    float f_smt = hasSmt and c.smt ? 1 : 0
+    float f_atrp = nz(str.tonumber(atrp), 0.69)
+    float f_costr = nz(str.tonumber(costr), 0.173)
+    float f_dirS = z.bull ? 0 : 1
+    float f_sessLondon = c.sessionName == "London" ? 1 : 0
+    float f_sessNY = c.sessionName == "NY" ? 1 : 0
+    float f_sessOther = c.sessionName == "Other" ? 1 : 0
+    p.p1 := ml_score_rr1(f_h, f_hatr, f_age, f_htf, f_pd, f_swp, f_disp, f_dspatr, f_vol, f_nest, f_depth, f_rej, f_eng, f_smt, f_atrp, f_costr, f_sessLondon, f_sessOther)
+    p.p2 := ml_score_rr2(f_h, f_hatr, f_age, f_htf, f_pd, f_swp, f_disp, f_dspatr, f_vol, f_nest, f_depth, f_rej, f_eng, f_smt, f_atrp, f_costr, f_dirS, f_sessLondon, f_sessNY, f_sessOther)
+    if na(p.p1) or na(p.p2) or p.p1 < 0 or p.p1 > 1 or p.p2 < 0 or p.p2 > 1
+        runtime.error("Invalid ML probability")
+    p.mlGrade := gradeRR1 ? (p.p1 >= 0.521 ? "A" : p.p1 >= 0.510 ? "B" : "C") : (p.p2 >= 0.335 ? "A" : p.p2 >= 0.320 ? "B" : "C")
+
+entrySignal(Zone z) =>
+    Plan p = z.plan
+    "IFVG|v=3" + p.tags + "|grade=" + p.grade + "|score=" + str.tostring(p.score) +
+      "|rr=" + str.tostring(reward, "0.##") + "|z=" + zoneKey(z) +
+      "|p1=" + decimalText(p.p1, "0.000") + "|p2=" + decimalText(p.p2, "0.000")
+
+// Count each unrestricted first-visit entry once, including overlapping zones.
+type MlStats
+    float sum1 = 0
+    float sum2 = 0
+    float lowest = 1
+    float highest = 0
+
+var MlStats mlStats = MlStats.new()
+
+paint(Zone z) =>
+    if not na(z.drawing)
+        Plan p = z.plan
+        bool faint = p.grade == "C"
+        bool bold = p.grade == "A"
+        color ink = faint ? color.gray : z.bull ? bullColor : bearColor
+        int transparency = faint and hideC ? 100 : faint ? 96 : bold ? 76 : 86
+        box.set_bgcolor(z.drawing, color.new(ink, transparency))
+        box.set_border_color(z.drawing, color.new(ink, faint ? (hideC ? 100 : 65) : bold ? 0 : 30))
+        box.set_border_width(z.drawing, bold ? 2 : 1)
+        string caption = p.grade + " " + str.tostring(p.score) + p.reason
+        if p.p1 >= mlMin1 and p.p2 >= mlMin2
+            caption += "\nML 1R " + str.tostring(100 * p.p1, "0") + "% · 2R " + str.tostring(100 * p.p2, "0") + "% · " + p.mlGrade
+        box.set_text(z.drawing, faint and hideC ? "" : caption)
+        box.set_text_color(z.drawing, ink)
+
+erase(Zone z) =>
+    box.delete(z.drawing)
+    label.delete(z.reactionTag)
+    z.drawing := na
+    z.reactionTag := na
+
+num(float x) =>
+    na(x) ? "null" : str.tostring(x, "0.########")
+yn(bool x) =>
+    x ? "true" : "false"
+quote(string x) =>
+    '"' + str.replace_all(str.replace_all(x, '\\', '\\\\'), '"', '\\"') + '"'
+
+contextJson(Context c) =>
+    string s = "null"
+    if not na(c)
+        s := '{"timestamp":' + num(c.stamp) + ',"session":' + quote(c.sessionName) + ',"minutes_from_session_open":' + num(c.minutes) +
+          ',"htf_bias":' + quote(c.htf == 1 ? "aligned" : c.htf == -1 ? "against" : "neutral") +
+          ',"premium_discount":' + num(c.dayPct) + ',"session_pct":' + num(c.sessionPct) +
+          ',"dist_pdh_pdl_atr":[' + num(c.pdHigh) + ',' + num(c.pdLow) + '],"dist_session_hl_atr":[' + num(c.sessHigh) + ',' + num(c.sessLow) +
+          '],"htf_overlap":' + yn(c.overlap != "none") + ',"overlap_type":' + quote(c.overlap) + ',"height_atr":' + num(c.heightAtr) +
+          ',"nested_fvg":' + yn(c.nested) + ',"smt_tag":' + (c.smt or c.known ? yn(c.smt) : "null") +
+          ',"atr_percentile":' + num(c.atrPct) + ',"efficiency":' + quote(c.regime) + ',"news_window":' + yn(c.newsFlag) +
+          ',"approach_speed_atr":' + num(c.speed) + ',"age_bars":' + num(c.age) + ',"touch_count":' + num(c.priorTouches) + '}'
+    s
+
+// Separate future outcomes from all entry features. The label report uses a
+// market close solely to transport the completed path in Trades > Exit > Signal.
+labelSignal(Zone z) =>
+    Research r = z.pathStats
+    string times = ""
+    for i = 0 to 7
+        times += (i == 0 ? "" : ",") + str.tostring(r.times.get(i))
+    "LAB|z=" + zoneKey(z) + "|t=" + times + "|n=" + num(r.bars) + "|s=" + num(r.stopBar) +
+      "|mfe=" + num(r.mfe) + "|mae=" + num(r.mae) + "|x=" + num(r.collisions) +
+      "|p=" + (str.startswith(z.result, "WIN_") ? "W" : z.result == "LOSS" ? "L" : "T") +
+      "|b=" + num(z.elapsed) + "|r=" + num(z.net) + "|a=" + (z.ambiguous ? "1" : "0")
+
+researchJson(Zone z) =>
+    Research r = z.pathStats
+    string data = '{"MFE_R":' + num(r.mfe) + ',"MAE_R":' + num(r.mae) + ',"bars_observed":' + num(r.bars) +
+      ',"bars_to_stop":' + (r.stopBar == 0 ? "null" : num(r.stopBar)) + ',"ambiguous_targets":' + num(r.collisions)
+    for [i, key] in keys
+        int t = r.times.get(i)
+        data += ',"hit_' + key + '":' + yn(t > 0) + ',"bars_to_' + key + '":' + (t == 0 ? "null" : num(t))
+    data + '}'
+
+// Create a strategy alert for alert() calls only. Route JSON by event and zone_id
+// at a webhook that appends rows to a sheet/DB. Enable one switch per alert if desired.
+emit(Zone z, string eventName) =>
+    bool enabled = switch eventName
+        "inversion" => sendFlip
+        "first_retest" => sendTouch
+        "repeat" => sendRepeat
+        => sendResult
+    if enabled and barstate.isrealtime
+        Plan p = z.plan
+        string head = str.format('"event":{0},"timestamp":{1},"symbol":{2},"tf":{3},"direction":{4},"zone_id":{5}', quote(eventName), num(time_close), quote(ticker.standard(syminfo.tickerid)), quote(timeframe.period), quote(z.bull ? "bull" : "bear"), quote(num(z.created) + "-" + num(z.id)))
+        string tags = ',"inversion_mode":' + quote(flipMode) + ',"strike_mode":' + quote(strikeMode) + ',"state":' + quote(z.state) +
+          ',"top":' + num(z.hi) + ',"bottom":' + num(z.lo) + ',"height_pct":' + num(gapSizePct(z.lo,z.hi)) + ',"height_atr":' + num(z.origin.heightAtr) +
+          ',"created_session":' + quote(z.origin.sessionName) + ',"inversion":' + contextJson(z.origin) + ',"retest":' + contextJson(z.touch) +
+          ',"sweep_before":' + yn(z.sweep > 0) + ',"sweep_depth_atr":' + num(z.sweep) + ',"body_range":' + num(z.bodyRatio) +
+          ',"body_atr":' + num(z.bodyAtr) + ',"close_location":' + num(z.closePct) + ',"vol_percentile":' + num(z.volumePct) +
+          ',"visits":' + num(z.visits) + ',"retest_depth_pct":' + num(z.depth) + ',"depth_at_entry":' + num(z.decisionDepth) + ',"rejection_time":' + num(z.rejection) +
+          ',"wick_body":' + num(z.wickRatio) + ',"engulfing":' + (na(z.rejection) ? "null" : yn(z.engulf)) +
+          ',"displacement_away":' + (na(z.rejection) ? "null" : yn(z.away)) + ',"bars_in_zone":' + num(z.barsInside)
+        string race = ',"reward_R":' + num(reward) + ',"zone_key":' + quote(zoneKey(z)) + ',"entry_model":' + quote(model) + ',"plan_time":' + num(p.stamp) + ',"entry_time":' + num(z.entryTime) +
+          ',"entry":' + num(p.entry) + ',"stop":' + num(p.stop) + ',"target":' + num(p.target) + ',"swing_distance":' + num(p.swingDistance) +
+          ',"spread_estimate":' + num(spread) + ',"cost_R":' + num(p.costR) + ',"cost_toxic":' + yn(p.costR > 0.1) +
+          ',"grade":' + quote(p.grade) + ',"limit_context":' + (confirm or na(z.touch) ? "null" : contextJson(p.features)) + ',"score":' + num(p.score) + ',"outcome":' + (z.result == "" ? "null" : quote(z.result)) +
+          ',"outcome_R":' + num(z.net) + ',"bars_to_outcome":' + num(z.elapsed) + ',"ambiguous":' + yn(z.ambiguous) +
+          ',"MFE_R":' + (na(z.entryBar) ? "null" : num(z.mfe)) + ',"MAE_R":' + (na(z.entryBar) ? "null" : num(z.mae)) + ',"hit_2R":' + (z.done2 ? yn(z.hit2) : "null")
+        if eventName == "research_complete"
+            race += ',"labels":' + researchJson(z)
+        alert('{' + head + tags + race + '}', alert.freq_all)
+
+// A close entry cannot use that candle's earlier range. For a resting limit,
+// assume adverse extremes are reachable, but credit a fill-bar target only
+// when the open or close proves the move followed entry. Stop always wins ties.
+advance(Zone z) =>
+    Plan p = z.plan
+    int dir = z.bull ? 1 : -1
+    int elapsed = bar_index - z.entryBar + (confirm ? 0 : 1)
+    bool fillBar = bar_index == z.entryBar
+    float adverse = dir * (p.entry - (z.bull ? low : high))
+    float move = dir * (close - p.entry)
+    float favorable = fillBar and confirm ? 0 : fillBar and dir * (open - p.entry) > 0 ? math.max(0, move) : dir * ((z.bull ? high : low) - p.entry)
+    bool stopHit = (not fillBar or not confirm) and (z.bull ? low <= p.stop : high >= p.stop)
+    bool timeout = elapsed >= horizon or (sessionTimeout and boundary)
+    float bestPrice = p.entry + dir * favorable
+    float extreme = z.bull ? high : low
+    bool reached = dir * (bestPrice - p.target) >= 0
+    bool reached2 = dir * (bestPrice - targetPrice(p.entry, dir, p.risk, 2)) >= 0
+    bool resolved = z.result != ""
+    if not resolved
+        z.mfe := math.max(z.mfe, favorable / p.risk)
+        z.mae := math.max(z.mae, fillBar and confirm ? 0 : adverse / p.risk)
+        if stopHit or reached or timeout
+            z.ambiguous := stopHit and dir * (extreme - p.target) >= 0
+            z.result := stopHit ? "LOSS" : reached ? "WIN_" + num(reward) + "R" : "TIMEOUT"
+            float wonR = dir * (p.target - p.entry) / p.risk
+            z.net := (stopHit ? -1.0 : reached ? wonR : move / p.risk) - p.costR
+            z.elapsed := elapsed
+            aggregate(z)
+    bool completed2 = not z.done2 and (stopHit or reached2 or timeout)
+    if completed2
+        z.done2 := true
+        z.hit2 := not stopHit and reached2
+        inc(3)
+        if z.hit2
+            inc(4)
+    if not resolved and z.result != ""
+        emit(z, "outcome")
+    else if completed2
+        emit(z, "followup_2R")
+
+    // Neither the selected target nor a 2R hit ends the independent path.
+    // Excursions include the terminal candle. Never credit new hits on a stop bar.
+    if multiTarget and not z.pathStats.finished
+        Research r = z.pathStats
+        r.mfe := math.max(r.mfe, favorable / p.risk)
+        r.mae := math.max(r.mae, fillBar and confirm ? 0 : adverse / p.risk)
+        for [i, level] in levels
+            if r.times.get(i) == 0
+                float price = targetPrice(p.entry, dir, p.risk, level)
+                if stopHit and dir * (extreme - price) >= 0
+                    r.collisions += 1
+                else if not stopHit and dir * (bestPrice - price) >= 0
+                    r.times.set(i, elapsed)
+        if stopHit or timeout
+            r.finished := true
+            r.bars := elapsed
+            r.stopBar := stopHit ? elapsed : 0
+            completed.set(0, completed.get(0) + 1)
+            for [i, t] in r.times
+                if t > 0
+                    hits.set(i, hits.get(i) + 1)
+            emit(z, "research_complete")
+            if labelReport and (z.bull == (mlSide == "Long"))
+                strategy.close(entryId(z), comment = labelSignal(z), immediately = true)
+
+visit(Zone z, bool overlap, bool strike, bool last) =>
+    bool first = na(z.firstTouch) and overlap
+    bool repeatVisit = overlap and not z.inside and not first
+    if first
+        z.state := "retested"
+        z.firstTouch := bar_index
+        z.touch := snapshot(z)
+        inc(0)
+    if strike or last
+        z.state := strike ? "struck" : "timed_out"
+    if first or repeatVisit
+        z.visits += 1
+    if repeatVisit
+        inc(1)
+        emit(z, "repeat")
+    z.inside := overlap
+    bool rejected = z.bull ? close > z.hi : close < z.lo
+    if not na(z.firstTouch) and not z.closedVisit
+        if overlap
+            z.barsInside += 1
+            float penetration = z.bull ? z.hi - low : high - z.lo
+            z.depth := math.max(nz(z.depth), math.min(100, 100 * penetration / (z.hi - z.lo)))
+        if rejected and not strike
+            z.rejection := time_close
+            z.wickRatio := body > 0 ? (z.bull ? math.min(open, close) - low : high - math.max(open, close)) / body : na
+            z.engulf := z.bull ? close[1] < open[1] and open <= close[1] and close >= open[1] : close[1] > open[1] and open >= close[1] and close <= open[1]
+            z.away := body >= threshold * atr and (z.bull ? close > open : close < open)
+        if confirm
+            z.plan := makePlan(z, z.touch, rejected and not strike ? close : edge(z))
+        // A wick inversion may finish on the wrong side of a limit. Never
+        // simulate a resting order that could not be posted on the prior bar.
+        bool postable = z.bull ? close[1] > z.plan.entry : close[1] < z.plan.entry
+        bool tradedThrough = postable and (z.bull ? low <= z.plan.entry : high >= z.plan.entry)
+        bool fill = confirm ? rejected and not strike : overlap and tradedThrough and z.plan.stamp < time_close
+        // Confirmation uses current penetration and rejection. A resting fill
+        // keeps the posted score, including on a strike or rejection candle.
+        if na(z.entryBar) and (confirm or not fill)
+            scorePlan(z)
+        if na(z.entryBar) and fill
+            if multiTarget
+                z.pathStats := Research.new(array.new<int>(8, 0))
+            z.decisionDepth := z.depth
+            z.entryBar := bar_index
+            z.entryTime := time_close
+            z.orderSignal := confirm
+            inc(5)
+            mlStats.sum1 += z.plan.p1
+            mlStats.sum2 += z.plan.p2
+            mlStats.lowest := math.min(mlStats.lowest, z.plan.p1, z.plan.p2)
+            mlStats.highest := math.max(mlStats.highest, z.plan.p1, z.plan.p2)
+        z.closedVisit := rejected or strike or last or not overlap or (sessionTimeout and boundary)
+        if first
+            emit(z, "first_retest")
+        if not first and not na(z.rejection)
+            emit(z, "rejection")
+        if z.closedVisit and na(z.entryBar)
+            z.result := "NO_FILL"
+            inc(2)
+            emit(z, "outcome")
+    if na(z.firstTouch) and not strike and not last
+        z.plan := makePlan(z, snapshot(z), edge(z))
+        scorePlan(z)
+    paint(z)
+
+// Native orders are separate from the unrestricted race population.
+// Pyramiding is a declaration constant. Normal mode retains the single winner,
+// flat-position gate and cancel/repost cycle. ML submits each eligible zone.
+allowed(string name) =>
+    filterSession == "All" or name == filterSession or (filterSession == "London + NY" and (name == "London" or name == "NY"))
+
+qualified(Plan p) =>
+    bool legacyPass = minimum == "All" or p.grade == "A" or (minimum == "B" and p.grade == "B")
+    legacyPass and (mlFilter == "All" or p.mlGrade == "A" or (mlFilter == "A+B" and p.mlGrade == "B"))
+
+quantity(Plan p) =>
+    float lots = budget / ((p.risk + cost) * lotValue)
+    float units = lots * lotValue / syminfo.pointvalue
+    math.floor(units / syminfo.mincontract) * syminfo.mincontract
+
+var Zone orderZone = na
+var int fillDayCount = 0
+var int orderBorn = na
+var bool moved = false
+var bool scaled = false
+var int skippedSize = 0
+
+bracket(Zone z, bool atBE, bool tookPart) =>
+    Plan p = z.plan
+    float stop = atBE ? p.entry : p.stop
+    float halfQty = math.floor(quantity(p) / 2 / syminfo.mincontract) * syminfo.mincontract
+    string id = entryId(z)
+    float halfPrice = targetPrice(p.entry, z.bull ? 1 : -1, p.risk, 0.5)
+    if partial and not tookPart and halfQty > 0 and reward > 0.5 and halfPrice != p.target
+        strategy.exit("Half" + id, id, comment = "Bracket", oca_name = "Half" + id, qty = halfQty, stop = stop, limit = halfPrice)
+    strategy.exit("Bracket" + id, id, stop = stop, limit = p.target, comment = "Bracket", oca_name = "Bracket" + id)
+
+submit(Zone z, float qty) =>
+    strategy.entry(entryId(z), z.bull ? strategy.long : strategy.short, qty = qty, limit = confirm ? na : z.plan.entry, comment = entrySignal(z))
+    if not labelReport
+        bracket(z, false, false)
+
+ready(Zone z) =>
+    confirm ? z.orderSignal : na(z.entryBar) and not z.closedVisit and (z.state == "active" or z.state == "retested") and (z.bull ? close > z.plan.entry : close < z.plan.entry)
+
+choose(Zone prior, Zone z) =>
+    ready(z) and qualified(z.plan) and (na(prior) or z.plan.score > prior.plan.score) ? z : prior
+
+// ML orders have independent management, including after a zone leaves waiting.
+// Keep only live trades and orders submitted since the last confirmed close.
+type WorkingOrder
+    Zone zone
+    bool atBE = false
+    bool tookPart = false
+
+var map<string, WorkingOrder> working = map.new<string, WorkingOrder>()
+
+manageML() =>
+    map<string, WorkingOrder> live = map.new<string, WorkingOrder>()
+    if strategy.opentrades > 0
+        for n = 0 to strategy.opentrades - 1
+            string id = strategy.opentrades.entry_id(n)
+            WorkingOrder w = working.get(id)
+            Zone z = w.zone
+            Plan p = z.plan
+            if not labelReport
+                w.atBE := w.atBE or (breakEven and (close - p.entry) * (z.bull ? 1 : -1) >= p.risk / 2)
+                w.tookPart := w.tookPart or math.abs(strategy.opentrades.size(n)) < quantity(p) - syminfo.mincontract / 2
+                bracket(z, w.atBE, w.tookPart)
+                int elapsed = bar_index - strategy.opentrades.entry_bar_index(n) + (confirm ? 0 : 1)
+                if elapsed >= horizon or ((flatten or sessionTimeout) and boundary)
+                    strategy.close(id, comment = "Timeout", immediately = true)
+            live.put(id, w)
+    for id in working.keys()
+        if not live.contains(id)
+            if not confirm
+                strategy.cancel(id)
+                strategy.cancel("Half" + id)
+                strategy.cancel("Bracket" + id)
+            working.remove(id)
+
+submitML(Zone z) =>
+    int skipped = 0
+    if ready(z) and (mlSide == "Both" or z.bull == (mlSide == "Long")) and not working.contains(entryId(z))
+        float qty = quantity(z.plan)
+        if qty > 0
+            submit(z, qty)
+            working.put(entryId(z), WorkingOrder.new(z))
+        else
+            skipped := 1
+    skipped
+
+// Release the oldest resolved drawing first when the storage cap is tight.
+// Unfinished statistical windows are never silently truncated.
+makeRoom(int retained) =>
+    int limit = math.min(showBoxes, capacity)
+    int remaining = retained
+    if remaining + waiting.size() > capacity
+        for [idx, item] in visible
+            if item.state == "expired" and finished(item)
+                erase(visible.remove(idx))
+                remaining -= 1
+                break
+    if visible.size() >= limit
+        Zone old = visible.shift()
+        if old.state == "expired" and finished(old)
+            remaining -= 1
+        erase(old)
+    remaining
+
+if barstate.isconfirmed
+    if barstate.isfirst and labelReport and (not mlExport or not trade or not multiTarget or not confirm or mlSide == "Both" or partial or breakEven or flatten or sessionTimeout or filterSession != "All")
+        runtime.error("ML label report requires Trade, ML and multi-target On, Confirmation, Long or Short, All sessions and all optional management Off.")
+    if barstate.isfirst and reward != math.round(reward, 2)
+        runtime.error("Use a reward multiplier with at most two decimal places.")
+    if gradeA < gradeB
+        runtime.error("A threshold must be at least B.")
+    if barstate.isfirst or dayId != dayId[1]
+        fillDayCount := 0
+    bool changed = strategy.closedtrades > nz(strategy.closedtrades[1])
+    bool holding = strategy.position_size != 0
+    bool filled = strategy.position_size[1] == 0 and (holding or changed)
+    if mlExport
+        manageML()
+    if filled and not mlExport
+        orderBorn := holding ? strategy.opentrades.entry_bar_index(0) : strategy.closedtrades.entry_bar_index(strategy.closedtrades - 1)
+        if not confirm or dayId == dayId[1] or orderBorn == bar_index
+            fillDayCount += 1
+    if holding and not mlExport
+        scaled := scaled or changed
+        Plan p = orderZone.plan
+        moved := moved or (breakEven and (close - p.entry) * (orderZone.bull ? 1 : -1) >= p.risk / 2)
+        bracket(orderZone, moved, scaled)
+        if bar_index - orderBorn + (confirm ? 0 : 1) >= horizon or ((flatten or sessionTimeout) and boundary)
+            strategy.close(entryId(orderZone), comment = "Timeout", immediately = true)
+    else if not mlExport
+        if not na(orderZone)
+            strategy.cancel_all()
+        orderZone := na
+        moved := false
+        scaled := false
+    Zone selected = na
+    bool mayTrade = trade and (mlExport or (not holding and fillDayCount < dailyCap)) and allowed(confirm ? sess : nextSess) and not ((flatten or sessionTimeout) and boundary)
+
+    // Score existing IFVGs first, so the inversion candle can never strike its own zone.
+    int i = waiting.size() - 1
+    while i >= 0
+        Zone z = waiting.get(i)
+        int age = bar_index - z.born
+        bool eligible = age > 0 and age <= strikeBars
+        bool selectedWasHit = strikeMode == "Close through" ? z.closeHit : z.wickHit
+        z.wickHit := z.wickHit or (eligible and (z.bull ? low < z.lo : high > z.hi))
+        z.closeHit := z.closeHit or (eligible and (z.bull ? close < z.lo : close > z.hi))
+        bool activeModeHit = strikeMode == "Close through" ? z.closeHit : z.wickHit
+        z.orderSignal := false
+        if eligible and not selectedWasHit
+            bool overlap = low <= z.hi and high >= z.lo
+            if na(z.firstTouch)
+                z.nested := z.nested or (z.bull ? upGap and high[2] >= z.lo and low <= z.hi and low - high[2] < z.hi - z.lo : downGap and low[2] <= z.hi and high >= z.lo and low[2] - high < z.hi - z.lo)
+            visit(z, overlap, activeModeHit, age >= strikeBars)
+            if mayTrade
+                if mlExport
+                    skippedSize += submitML(z)
+                else
+                    selected := choose(selected, z)
+            if (activeModeHit or age >= strikeBars) and hideC and z.plan.grade == "C" and not na(z.drawing)
+                erase(z)
+                int indexVisible = visible.indexof(z)
+                if indexVisible >= 0
+                    visible.remove(indexVisible)
+
+            if activeModeHit
+                // A strike wins over a rejection on the same candle.
+                if z.reactionState == 1
+                    z.reactionState := 3
+                    int idx = z.bull ? 0 : 1
+                    held.set(idx, held.get(idx) - 1)
+                    bump(heldThenStruck, z.bull)
+                    if not na(z.reactionTag)
+                        label.set_text(z.reactionTag, "Held, then struck")
+                        label.set_color(z.reactionTag, color.gray)
+                else if z.reactionState == 0
+                    if na(z.firstTouch)
+                        z.reactionState := 5
+                        bump(skippedZone, z.bull)
+                    else
+                        z.reactionState := 2
+                        bump(noRejection, z.bull)
+            else if z.reactionState == 0
+                if not na(z.firstTouch)
+                    int elapsed = bar_index - z.firstTouch + 1
+                    bool rejected = z.bull ? close > z.hi : close < z.lo
+                    if elapsed <= reactionBars and rejected
+                        z.reactionState := 1
+                        bump(held, z.bull)
+                        if showReactionLabels and not na(z.drawing) and not (hideC and z.plan.grade == "C")
+                            z.reactionTag := label.new(bar_index, z.bull ? low : high, z.bull ? "Support held" : "Resistance held", style = z.bull ? label.style_label_up : label.style_label_down, color = z.bull ? bullColor : bearColor, textcolor = color.white, size = size.tiny)
+                    else if elapsed >= reactionBars or age >= strikeBars
+                        z.reactionState := 2
+                        bump(noRejection, z.bull)
+                else if age >= strikeBars
+                    z.reactionState := 4
+                    bump(neverTouched, z.bull)
+            if not na(z.drawing)
+                box.set_right(z.drawing, time_close)
+            if activeModeHit
+                bump(struck, z.bull)
+                if not na(z.drawing)
+                    box.set_bgcolor(z.drawing, color.new(z.plan.grade == "C" ? color.gray : z.bull ? bullColor : bearColor, 93))
+                    box.set_border_style(z.drawing, line.style_dashed)
+            else if age >= strikeBars
+                bump(expired, z.bull)
+                if not na(z.drawing)
+                    box.set_bgcolor(z.drawing, color.new(color.gray, 96))
+                    box.set_border_color(z.drawing, color.new(color.gray, 60))
+
+        if not finished(z)
+            advance(z)
+
+        // Give every zone the same follow-up before it enters the size statistics.
+        if age == strikeBars
+            float sizePct = gapSizePct(z.lo, z.hi)
+            if not na(sizePct)
+                int key = int(math.floor(sizePct / bucketPct + 0.000000001))
+                addToBin(observedBySize, key)
+                matured += 1
+                if z.wickHit
+                    maturedWick += 1
+                    int n = addToBin(wickBySize, key)
+                    if na(wickModeBin) or n > wickModeHits or (n == wickModeHits and key < wickModeBin)
+                        wickModeBin := key
+                        wickModeHits := n
+                if z.closeHit
+                    maturedClose += 1
+                    int n = addToBin(closeBySize, key)
+                    if na(closeModeBin) or n > closeModeHits or (n == closeModeHits and key < closeModeBin)
+                        closeModeBin := key
+                        closeModeHits := n
+            z.state := "expired"
+        if age >= strikeBars and finished(z)
+            if not na(z.drawing)
+                archived += 1
+            waiting.remove(i)
+        i -= 1
+
+    // The original strict close flip remains the default.
+    int j = candidates.size() - 1
+    while j >= 0
+        Gap g = candidates.get(j)
+        int age = bar_index - g.born
+        bool flip = age > 0 and age <= flipBars and (g.bull ? (flipMode == "Close through" ? close : low) < g.lo : (flipMode == "Close through" ? close : high) > g.hi)
+        if flip
+            Zone z = Zone.new(g.lo, g.hi, bar_index, not g.bull)
+            z.id := time[bar_index - g.born]
+            z.created := time_close
+            z.bin := int(math.floor(gapSizePct(z.lo,z.hi) / bucketPct + 0.000000001))
+            z.sweep := z.bull ? (sinceUp[1] < sweepBars ? depthUp[1] : 0) : (sinceDown[1] < sweepBars ? depthDown[1] : 0)
+            z.bodyRatio := body / span
+            z.bodyAtr := body / atr
+            z.closePct := (close - low) / span
+            z.volumePct := volRank
+            z.origin := snapshot(z)
+            z.plan := makePlan(z, z.origin, edge(z))
+            scorePlan(z)
+            bump(total, z.bull)
+            if waiting.size() >= capacity
+                runtime.error("Zone limit reached by unfinished windows. Raise Zone storage limit or shorten follow-up.")
+            waiting.push(z)
+            if showBoxes > 0
+                archived := makeRoom(archived)
+                z.drawing := box.new(time, z.hi, time_close, z.lo, xloc = xloc.bar_time, text_size = size.tiny, text_halign = text.align_left)
+                paint(z)
+                visible.push(z)
+            emit(z, "inversion")
+            if mayTrade and not confirm
+                if mlExport
+                    skippedSize += submitML(z)
+                else
+                    selected := choose(selected, z)
+
+            candidates.remove(j)
+        else if age >= flipBars
+            candidates.remove(j)
+        j -= 1
+
+    if bar_index >= 2
+        if low > high[2] and passesMinimum(high[2], low)
+            candidates.push(Gap.new(high[2], low, bar_index, true))
+        if high < low[2] and passesMinimum(high, low[2])
+            candidates.push(Gap.new(high, low[2], bar_index, false))
+
+    if not na(selected)
+        float qty = quantity(selected.plan)
+        if qty > 0
+            orderZone := selected
+            submit(selected, qty)
+        else
+            skippedSize += 1
+
+Stats headline = groups.get(0)
+plot(na(headline) ? 0 : headline.returns.size(), "Races resolved", display = display.data_window)
+plot(na(headline) ? 0 : headline.net, "Net R sum", display = display.data_window)
+plot(na(headline) ? 0 : headline.ambiguities, "Ambiguous", display = display.data_window)
+plot(na(headline) ? 0 : headline.toxic, "Cost-toxic", display = display.data_window)
+bool openTrade = strategy.position_size != 0 and not na(orderZone)
+plot(openTrade ? strategy.position_avg_price : na, "Entry", color.blue, 2, plot.style_linebr)
+plot(openTrade ? (moved ? orderZone.plan.entry : orderZone.plan.stop) : na, "Stop", color.red, 2, plot.style_linebr)
+plot(openTrade ? orderZone.plan.target : na, "Target", color.green, 2, plot.style_linebr)
+plot(counts.get(0), "First visits", display = display.data_window)
+plot(counts.get(1), "Repeat visits", display = display.data_window)
+plot(counts.get(2), "Unfilled", display = display.data_window)
+plot(counts.get(5), "Races entered", display = display.data_window)
+plot(skippedSize, "Size skips", display = display.data_window)
+
+int bulls = total.get(0)
+int bears = total.get(1)
+int bullStrikes = struck.get(0)
+int bearStrikes = struck.get(1)
+int bullExpired = expired.get(0)
+int bearExpired = expired.get(1)
+
+plot(bulls + bears, "Confirmed IFVGs", display = display.data_window)
+plot(bullStrikes + bearStrikes, "Struck IFVGs", display = display.data_window)
+
+if showDashboard and (barstate.islastconfirmedhistory or (barstate.islast and barstate.isconfirmed))
+    table.cell(dash, 0, 0, "IFVG Strike Lab • " + flipMode, text_color = color.white)
+    table.cell(dash, 1, 0, "Bull", text_color = bullColor)
+    table.cell(dash, 2, 0, "Bear", text_color = bearColor)
+    table.cell(dash, 3, 0, "All", text_color = color.white)
+    dashRow(1, "Confirmed", bulls, bears)
+    dashRow(2, "Struck", bullStrikes, bearStrikes)
+    dashRow(3, "Waiting", bulls - bullStrikes - bullExpired, bears - bearStrikes - bearExpired)
+    dashRow(4, "Timed out", bullExpired, bearExpired)
+    int decided = bullStrikes + bearStrikes + bullExpired + bearExpired
+    string rate = decided > 0 ? str.tostring(100.0 * (bullStrikes + bearStrikes) / decided, "#.0") + "%" : "n/a"
+    table.cell(dash, 0, 5, "Strike % (resolved)", text_color = color.white)
+    table.cell(dash, 3, 5, rate, text_color = color.white)
+    table.cell(dash, 0, 6, "Height stats", text_color = color.white)
+    table.cell(dash, 1, 6, "Most common size", text_color = color.white)
+    table.cell(dash, 2, 6, "Bin / all strikes", text_color = color.white)
+    table.cell(dash, 3, 6, "Strike rate in bin", text_color = color.white)
+    sizeRow(7, "Wick through", wickModeBin, wickModeHits, maturedWick)
+    sizeRow(8, "Close through", closeModeBin, closeModeHits, maturedClose)
+    table.cell(dash, 0, 9, "Full-window zones", text_color = color.white)
+    table.cell(dash, 3, 9, str.tostring(matured), text_color = color.white)
+    table.cell(dash, 0, 10, "First retest / " + strikeMode, text_color = color.white)
+    table.cell(dash, 1, 10, "Bull", text_color = bullColor)
+    table.cell(dash, 2, 10, "Bear", text_color = bearColor)
+    table.cell(dash, 3, 10, "All", text_color = color.white)
+    dashRow(11, "Held (not struck)", held.get(0), held.get(1))
+    dashRow(12, "Held, then struck", heldThenStruck.get(0), heldThenStruck.get(1))
+    dashRow(13, "Touched, no rejection", noRejection.get(0), noRejection.get(1))
+    dashRow(14, "Never touched", neverTouched.get(0), neverTouched.get(1))
+    dashRow(15, "Struck without overlap", skippedZone.get(0), skippedZone.get(1))
+    int pendingBull = bulls - held.get(0) - heldThenStruck.get(0) - noRejection.get(0) - neverTouched.get(0) - skippedZone.get(0)
+    int pendingBear = bears - held.get(1) - heldThenStruck.get(1) - noRejection.get(1) - neverTouched.get(1) - skippedZone.get(1)
+    dashRow(16, "Retest pending", pendingBull, pendingBear)
+
+string panelPos = dashboardCorner == "Top right" or dashboardCorner == "Bottom right" ? position.bottom_left : position.bottom_right
+var table panel = table.new(panelPos, 6, multiTarget ? 45 : 40, bgcolor = color.new(#101820, 6), border_width = 0)
+var array<string> names = array.from("All fills", "Bull", "Bear", "HTF aligned", "HTF against", "Neutral", "Asia", "London", "NY", "Other", "Sweep", "No sweep", "Lower ⅓", "Middle ⅓", "Upper ⅓", "Strong", "Weak", "SMT", "No SMT", "SMT n/a", "Depth <50%", "Depth ≥50%", "Grade A", "Grade B", "Grade C", "Cost-toxic", "Cost ≤0.10R")
+cell(int col, int row, string s, color ink = color.white) =>
+    table.cell(panel, col, row, s, text_color = ink, text_size = size.tiny, bgcolor = row % 2 == 0 ? #1B2C38 : #11202C, text_halign = col == 0 ? text.align_left : text.align_right)
+
+fmt(float x) =>
+    na(x) ? "—" : str.tostring(x, "0.00")
+metric(int col, int row, float x) =>
+    cell(col, row, fmt(x), x > 0 ? #61DDB1 : x < 0 ? #FFA083 : color.silver)
+statsRow(int row, int key, string name) =>
+    Stats s = groups.get(key)
+    int n = na(s) ? 0 : s.returns.size()
+    int half = int(n/2)
+    cell(0, row, name)
+    cell(1, row, (n >= 30 and n < 100 ? "~" : "") + str.tostring(n))
+    if n < 30 and key != 0
+        cell(2, row, "n too small", color.silver)
+        for col = 3 to 5
+            cell(col, row, "—", color.silver)
+    else if n > 0
+        cell(2, row, str.tostring(100.0 * s.wins / n, "0.0") + "%")
+        metric(3, row, s.net / n)
+        metric(4, row, half > 0 ? s.first / half : na)
+        metric(5, row, (s.net - s.first) / (n - half))
+
+if racePanel and (barstate.islastconfirmedhistory or (barstate.islast and barstate.isconfirmed))
+    cell(0, 0, labelReport ? "LABELS ONLY" : "UNVALIDATED", color.orange)
+    cell(1, 0, model)
+    cell(2, 0, "Flip")
+    cell(3, 0, flipMode)
+    cell(4, 0, "Strike")
+    cell(5, 0, strikeMode)
+    Stats all = headline
+    int n = na(all) ? 0 : all.returns.size()
+    cell(0, 1, "PF / MFE / MAE")
+    cell(1, 1, n == 0 ? "—" : all.loss > 0 ? fmt(all.profit / all.loss) : all.profit > 0 ? "∞" : "—")
+    cell(2, 1, n == 0 ? "—" : fmt(all.mfe / n))
+    cell(3, 1, n == 0 ? "—" : fmt(all.mae / n))
+    cell(4, 1, "2R")
+    cell(5, 1, num(counts.get(4)) + "/" + num(counts.get(3)))
+    cell(0, 2, "Ambiguous")
+    cell(1, 2, n == 0 ? "0" : num(all.ambiguities))
+    cell(2, 2, "Cost-toxic")
+    cell(3, 2, n == 0 ? "0" : num(all.toxic))
+    cell(4, 2, "Timeout")
+    cell(5, 2, n == 0 ? "0" : num(all.timeouts))
+    cell(0, 3, "First / repeat")
+    cell(1, 3, num(counts.get(0)) + "/" + num(counts.get(1)))
+    cell(2, 3, "No fill")
+    cell(3, 3, num(counts.get(2)))
+    cell(4, 3, "Open")
+    cell(5, 3, num(counts.get(5) - n))
+    cell(0, 4, "Race • net R")
+    cell(1, 4, "n")
+    cell(2, 4, "Win " + num(reward) + "R")
+    cell(3, 4, "E[R]")
+    cell(4, 4, "First ½")
+    cell(5, 4, "Last ½")
+    for [idx, name] in names
+        statsRow(5 + idx, idx, name)
+    for j = 0 to 5
+        int bin = int(math.floor(minFvgPct / bucketPct + 1e-9)) + binPage * 6 + j
+        statsRow(32+j, 100 + bin, num(bin * bucketPct) + "–<" + num((bin+1) * bucketPct) + "%")
+    bool mismatch = syminfo.pointvalue != lotValue or syminfo.currency != "USD" or syminfo.mintick != 0.001
+    cell(0, 38, mismatch ? "Check PV / tick" : "PV / tick", mismatch ? color.orange : color.white)
+    cell(1, 38, num(syminfo.pointvalue) + "/" + num(syminfo.mintick))
+    cell(2, 38, "Fee/side")
+    cell(3, 38, num(fee), math.abs(fee - 0.015) > 1e-8 ? color.orange : color.white)
+    cell(4, 38, not trade ? "OFF" : mlExport ? "ML " + mlSide : minimum)
+    cell(5, 38, "Skips " + num(skippedSize))
+
+    int mlRow = multiTarget ? 44 : 39
+    int samples = counts.get(5)
+    cell(0, mlRow, "ML n=" + str.tostring(samples))
+    cell(1, mlRow, "1R")
+    cell(2, mlRow, samples > 0 ? fmt(100 * mlStats.sum1 / samples) + "%" : "—")
+    cell(3, mlRow, "2R")
+    cell(4, mlRow, samples > 0 ? fmt(100 * mlStats.sum2 / samples) + "%" : "—")
+    cell(5, mlRow, samples > 0 ? fmt(mlStats.lowest) + "–" + fmt(mlStats.highest) : "—")
+
+    if multiTarget
+        int paths = completed.get(0)
+        cell(0, 39, "Original stop")
+        cell(1, 39, "Hits")
+        cell(2, 39, "Rate")
+        cell(3, 39, "n=" + num(paths))
+        cell(4, 39, "Hits")
+        cell(5, 39, "Rate")
+        for [i, level] in levels
+            int col = i < 4 ? 0 : 3
+            int row = 40 + i % 4
+            cell(col, row, num(level) + "R")
+            cell(col + 1, row, num(hits.get(i)))
+            cell(col + 2, row, paths > 0 ? fmt(100.0 * hits.get(i) / paths) + "%" : "—")
