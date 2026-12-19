@@ -1,0 +1,637 @@
+//@version=6
+indicator("DT CUSUM + Displacement Sweep Reversal", "DT CUSUM Sweep", overlay = true,
+     max_boxes_count = 100, max_lines_count = 100, max_labels_count = 150, behind_chart = false)
+
+// An indicator can journal events in Pine Logs. Exporting an ML CSV dataset
+// requires a separate strategy edition with an explicit export schema.
+const string CUSUM = "CUSUM"
+const string SWEEP = "Sweep and confirmation"
+const string GATE = "Signal filters"
+const string RISK = "Trade geometry and costs"
+const string STYLE = "Chart style"
+const string JOURNAL = "Journal and alerts"
+
+int lookback = input.int(50, "Return lookback", minval = 10, group = CUSUM)
+float threshold = input.float(4.0, "Threshold", minval = 0.1, step = 0.1, group = CUSUM)
+float slack = input.float(0.5, "Slack", minval = 0, step = 0.1, group = CUSUM)
+bool freezeReference = input.bool(false, "Freeze reference at last flip", group = CUSUM)
+int flipCooldown = input.int(0, "Flip cooldown bars", minval = 0, group = CUSUM)
+bool showTint = input.bool(true, "Tint regime background", group = CUSUM)
+
+int pivotLength = input.int(3, "Swing pivot length", minval = 1, maxval = 20, group = SWEEP)
+int reversalBars = input.int(10, "Max reversal bars", minval = 5, maxval = 20, group = SWEEP)
+int zoneBars = input.int(20, "CE entry window bars", minval = 1, maxval = 500, group = SWEEP)
+int atrLength = input.int(14, "ATR length", minval = 1, group = SWEEP)
+float bodyMultiple = input.float(0.8, "Significant body × ATR", minval = 0.1, step = 0.1, group = SWEEP)
+float gapMultiple = input.float(0.15, "Minimum FVG × ATR", minval = 0, step = 0.05, group = SWEEP)
+int maxLevelAge = input.int(150, "Max level age (0 = unlimited)", minval = 0, group = SWEEP)
+bool deduplicate = input.bool(true, "One sweep per pivot ID", group = SWEEP)
+bool orderTolerant = input.bool(false, "Order-tolerant confirmation", group = SWEEP)
+bool legacyFvgCarry = input.bool(false, "Legacy FVG carry in same-bar mode", group = SWEEP,
+     tooltip = "Allows the original source's prior FVG with a same-bar displacement and structure break. Ignored in order-tolerant mode.")
+bool invalidatePending = input.bool(false, "Invalidate pending on a close beyond sweep extreme", group = SWEEP,
+     tooltip = "Confirmed zones always invalidate through the sweep extreme. This option also cancels a pre-confirmation candidate.")
+
+string cusumMode = input.string("PriorFlipRequired", "CUSUM mode", options = ["PriorFlipRequired", "VetoOnly", "Off"], group = GATE)
+int maxFlipAge = input.int(12, "Max flip age at confirmation close", minval = 0, group = GATE)
+bool filterSession = input.bool(true, "Use confirmation sessions", group = GATE)
+string sessionZone = input.string("Europe/Bucharest", "Session and journal time zone", group = GATE,
+     tooltip = "Use an IANA zone such as Europe/Bucharest for automatic DST.")
+string sessionOne = input.session("0900-1200", "Session 1", group = GATE)
+string sessionTwo = input.session("1530-1830", "Session 2", group = GATE)
+int dailyCap = input.int(1, "Max signals per day (0 = unlimited)", minval = 0, group = GATE)
+int signalCooldown = input.int(0, "Signal cooldown bars", minval = 0, group = GATE)
+
+float stopBuffer = input.float(0.10, "Stop buffer × confirmation ATR", minval = 0.01, step = 0.01, group = RISK)
+float tightStop = input.float(4.80, "Flag stop distance below", minval = 0, step = 0.10, group = RISK)
+float maxStop = input.float(12.00, "Reject stop distance above", minval = 0.01, step = 0.10, group = RISK)
+float targetR = input.float(1.5, "Target R", minval = 0.1, step = 0.1, group = RISK)
+int holdBars = input.int(20, "Time exit bars (entry bar is 1)", minval = 1, maxval = 500, group = RISK)
+float spread = input.float(0.43, "Spread per unit (one full spread)", minval = 0, step = 0.01, group = RISK)
+float commission = input.float(0.03, "Commission per unit (round trip)", minval = 0, step = 0.01, group = RISK)
+float slippage = input.float(0.02, "Slippage per unit (round trip)", minval = 0, step = 0.01, group = RISK)
+float roundTripCost = spread + commission + slippage
+
+color bull = input.color(#089981, "Bullish / TP", group = STYLE)
+color bear = input.color(#f23645, "Bearish / SL", group = STYLE)
+color entryColor = input.color(#517bf0, "Entry band", group = STYLE)
+color inactiveColor = input.color(#858b98, "Invalidated / expired", group = STYLE)
+color labelText = input.color(color.white, "Label and dashboard text", group = STYLE)
+color panelColor = input.color(#171d2a, "Dashboard background", group = STYLE)
+int tintTransparency = input.int(95, "Regime tint transparency", minval = 0, maxval = 100, group = STYLE)
+int rewardTransparency = input.int(88, "TP and SL fill transparency", minval = 0, maxval = 100, group = STYLE)
+int entryTransparency = input.int(68, "Entry band transparency", minval = 0, maxval = 100, group = STYLE)
+int fvgTransparency = input.int(84, "FVG fill transparency", minval = 0, maxval = 100, group = STYLE)
+int outlineTransparency = input.int(15, "Outline, lines and markers transparency", minval = 0, maxval = 100, group = STYLE)
+int fadedTransparency = input.int(94, "Resolved drawing transparency", minval = 0, maxval = 100, group = STYLE)
+int dashboardTransparency = input.int(8, "Dashboard transparency", minval = 0, maxval = 100, group = STYLE)
+int maxSets = input.int(5, "Max visible zone sets", minval = 1, maxval = 20, group = STYLE)
+bool journalLogs = input.bool(true, "Write candidate journal to Pine Logs", group = JOURNAL)
+bool payloadAlerts = input.bool(true, "Enable dynamic event alerts", group = JOURNAL)
+
+const string PASS = "pass"
+const string CUSUM_OPPOSING = "cusum_opposing"
+const string CUSUM_STALE = "cusum_stale"
+const string OUTSIDE_SESSION = "outside_session"
+const string DAILY_CAP = "daily_cap"
+const string COOLDOWN = "cooldown"
+const string STOP_TOO_WIDE = "stop_too_wide"
+const string EXPIRED_NO_CONFIRM = "expired_no_confirm"
+const string INVALIDATED = "invalidated"
+
+type Setup
+    int id
+    int direction
+    int pivotTime
+    float level
+    int sweptBar
+    float extreme
+    int breakTime
+    float breakLevel
+    int displacementAt = na
+    int gapAt = na
+    int breakAt = na
+    float top = na
+    float bottom = na
+    float ce = na
+    int confirmedBar = na
+    float stop = na
+    float estimatedRisk = na
+    float estimatedTarget = na
+    float entry = na
+    float risk = na
+    float target = na
+    bool tradeDone = false
+    bool zoneDone = false
+    string zoneStatus = ""
+    bool terminal = false
+    bool visible = false
+    box zone = na
+    box tpBox = na
+    box slBox = na
+    box entryBand = na
+    line sweepLine = na
+    line structureLine = na
+    line ceLine = na
+    label tpLabel = na
+    label slLabel = na
+    label entryLabel = na
+    label ceLabel = na
+    label ceMark = na
+    label zoneMark = na
+    label tradeMark = na
+
+price(float value) =>
+    na(value) ? "—" : str.tostring(value, format.mintick)
+
+number(float value) =>
+    na(value) ? "—" : str.tostring(value, "#.##")
+
+jsonNum(float value) =>
+    na(value) ? "null" : str.tostring(value, "0.########")
+
+directionName(int direction) =>
+    direction == 1 ? "LONG" : direction == -1 ? "SHORT" : "—"
+
+regimeName(int regime) =>
+    regime == 1 ? "BULL" : regime == -1 ? "BEAR" : "WARMUP"
+
+directionColor(int direction) =>
+    direction == 1 ? bull : bear
+
+riskReason(float distance) =>
+    na(distance) or distance <= 0 ? INVALIDATED : distance > maxStop ? STOP_TOO_WIDE : PASS
+
+insideSession(string hours, int localMinute) =>
+    int start = int(str.tonumber(str.substring(hours, 0, 2))) * 60 + int(str.tonumber(str.substring(hours, 2, 4)))
+    int finish = int(str.tonumber(str.substring(hours, 5, 7))) * 60 + int(str.tonumber(str.substring(hours, 7, 9)))
+    start < finish ? localMinute >= start and localMinute < finish : localMinute >= start or localMinute < finish
+
+method resetDrawing(Setup self) =>
+    box.delete(self.zone)
+    box.delete(self.tpBox)
+    box.delete(self.slBox)
+    box.delete(self.entryBand)
+    line.delete(self.sweepLine)
+    line.delete(self.structureLine)
+    line.delete(self.ceLine)
+    label.delete(self.tpLabel)
+    label.delete(self.slLabel)
+    label.delete(self.entryLabel)
+    label.delete(self.ceLabel)
+    label.delete(self.ceMark)
+    label.delete(self.zoneMark)
+    label.delete(self.tradeMark)
+    self.visible := false
+
+method makeRoom(array<Setup> displayed) =>
+    if array.size(displayed) >= maxSets
+        int evict = na
+        for [index, item] in displayed
+            if na(item.confirmedBar)
+                evict := index
+                break
+            if na(evict) and (item.terminal or item.zoneDone)
+                evict := index
+        Setup oldest = array.remove(displayed, nz(evict, 0))
+        oldest.resetDrawing()
+
+edgeLabel(int right, float value, string caption, color ink) =>
+    label.new(right, value, caption, style = label.style_label_left, color = color.new(ink, outlineTransparency),
+         textcolor = labelText, size = size.tiny)
+
+barMarker(float value, string caption, color ink) =>
+    label.new(bar_index, value, caption, style = label.style_label_left, color = color.new(ink, outlineTransparency),
+         textcolor = labelText, size = size.tiny)
+
+method openDrawing(Setup self) =>
+    color ink = color.new(directionColor(self.direction), outlineTransparency)
+    self.sweepLine := line.new(self.pivotTime, self.level, time, self.level, xloc = xloc.bar_time, color = ink)
+    self.zone := box.new(bar_index, math.max(self.level, self.extreme), bar_index + 1, math.min(self.level, self.extreme),
+         border_color = ink, border_style = line.style_dashed, bgcolor = na)
+    self.visible := true
+
+method confirmDrawing(Setup self) =>
+    color ink = directionColor(self.direction)
+    color stroke = color.new(ink, outlineTransparency)
+    box.delete(self.zone)
+    // Set all vertical coordinates once. Only right-edge setters run afterward.
+    self.zone := box.new(bar_index, self.top, bar_index + 1, self.bottom, border_color = stroke,
+         bgcolor = color.new(ink, fvgTransparency))
+    self.ceLine := line.new(bar_index, self.ce, bar_index + 1, self.ce, color = stroke, style = line.style_dotted)
+    self.ceLabel := edgeLabel(bar_index + 1, self.ce, "CE " + price(self.ce) + " · hypothetical", ink)
+    self.structureLine := line.new(self.breakTime, self.breakLevel, self.breakAt, self.breakLevel, xloc = xloc.bar_time,
+         color = stroke, style = line.style_dotted)
+
+method openTradeDrawing(Setup self) =>
+    int right = bar_index + 1
+    float halfTick = syminfo.mintick * 0.5
+    self.tpBox := box.new(bar_index, math.max(self.target, self.entry), right, math.min(self.target, self.entry),
+         border_color = color.new(bull, outlineTransparency), bgcolor = color.new(bull, rewardTransparency))
+    self.slBox := box.new(bar_index, math.max(self.stop, self.entry), right, math.min(self.stop, self.entry),
+         border_color = color.new(bear, outlineTransparency), bgcolor = color.new(bear, rewardTransparency))
+    self.entryBand := box.new(bar_index, self.entry + halfTick, right, self.entry - halfTick,
+         border_color = color.new(entryColor, outlineTransparency), bgcolor = color.new(entryColor, entryTransparency))
+    self.tpLabel := edgeLabel(right, self.target, "TP " + price(self.target) + " · +" + number(targetR) + "R", bull)
+    self.slLabel := edgeLabel(right, self.stop, "SL " + price(self.stop) + " · −1R", bear)
+    self.entryLabel := edgeLabel(right, self.entry, "Open " + price(self.entry) + " · 0R", entryColor)
+
+method advanceZone(Setup self) =>
+    if self.visible
+        box.set_right(self.zone, bar_index + 1)
+        if not na(self.ceLine)
+            line.set_x2(self.ceLine, bar_index + 1)
+            label.set_x(self.ceLabel, bar_index + 1)
+
+method advanceTrade(Setup self) =>
+    if self.visible and not na(self.tpBox)
+        box.set_right(self.tpBox, bar_index + 1)
+        box.set_right(self.slBox, bar_index + 1)
+        box.set_right(self.entryBand, bar_index + 1)
+        label.set_x(self.tpLabel, bar_index + 1)
+        label.set_x(self.slLabel, bar_index + 1)
+        label.set_x(self.entryLabel, bar_index + 1)
+
+method fadeZone(Setup self, color ink, bool clearSwing) =>
+    if self.visible
+        box.set_bgcolor(self.zone, color.new(ink, fadedTransparency))
+        box.set_border_color(self.zone, color.new(ink, fadedTransparency))
+        if not na(self.ceLine)
+            line.set_color(self.ceLine, color.new(ink, fadedTransparency))
+            label.set_color(self.ceLabel, color.new(ink, fadedTransparency))
+        if clearSwing
+            line.set_color(self.sweepLine, color.new(ink, fadedTransparency))
+            if not na(self.structureLine)
+                line.set_color(self.structureLine, color.new(ink, fadedTransparency))
+
+method tradeResult(Setup self, float exitPrice, string result, color ink) =>
+    float grossR = self.direction * (exitPrice - self.entry) / self.risk
+    if self.visible
+        string caption = result + " · " + (grossR > 0 ? "+" : "") + number(grossR) + "R"
+        self.tradeMark := barMarker(exitPrice, caption, ink)
+    if journalLogs
+        log.info("primary_exit|id=" + str.tostring(self.id) + "|result=" + result + "|exit=" + jsonNum(exitPrice)
+             + "|gross_R=" + jsonNum(grossR) + "|net_R=" + jsonNum(grossR - roundTripCost / self.risk))
+    self.tradeDone := true
+
+// The original CUSUM resets on every threshold event, including same-direction
+// events. Keep those events as flips for age, cooldown and alert purposes.
+float returns = math.log(close / nz(close[1], close))
+float priorMean = ta.sma(returns, lookback)[1]
+float priorStd = ta.stdev(returns, lookback)[1]
+var float frozenMean = na
+var float frozenStd = na
+var float positiveSum = 0.0
+var float negativeMagnitude = 0.0
+var int regime = 0
+var int lastFlip = na
+bool flipUp = false
+bool flipDown = false
+
+if barstate.isconfirmed and not na(priorStd)
+    float mean = freezeReference ? nz(frozenMean, priorMean) : priorMean
+    float deviation = freezeReference ? nz(frozenStd, priorStd) : priorStd
+    float zScore = (returns - mean) / (deviation == 0 ? 1.0 : deviation)
+    positiveSum := math.max(0, positiveSum + zScore - slack)
+    negativeMagnitude := math.max(0, negativeMagnitude - zScore - slack)
+    if na(lastFlip) or bar_index - lastFlip > flipCooldown
+        flipUp := positiveSum > threshold
+        flipDown := not flipUp and negativeMagnitude > threshold
+        if flipUp or flipDown
+            regime := flipUp ? 1 : -1
+            lastFlip := bar_index
+            frozenMean := priorMean
+            frozenStd := priorStd
+            positiveSum := 0
+            negativeMagnitude := 0
+
+int flipAge = na(lastFlip) ? na : bar_index - lastFlip
+float pressure = math.max(-100, math.min(100, 100 * (positiveSum - negativeMagnitude) / threshold))
+color regimeInk = regime == 0 ? inactiveColor : directionColor(regime)
+bgcolor(showTint and regime != 0 ? color.new(regimeInk, tintTransparency) : na, title = "CUSUM regime background")
+plotshape(flipUp, "CUSUM flip long", shape.triangleup, location.belowbar, color.new(bull, outlineTransparency), size = size.tiny)
+plotshape(flipDown, "CUSUM flip short", shape.triangledown, location.abovebar, color.new(bear, outlineTransparency), size = size.tiny)
+plot(regime, "CUSUM regime", display = display.data_window)
+plot(pressure, "CUSUM pressure (%)", display = display.data_window)
+plot(flipAge, "Bars since CUSUM flip", display = display.data_window)
+
+eventPayload(string event, Setup item, int direction, string detail) =>
+    float level = na
+    float ce = na
+    float stop = na
+    float target = na
+    int id = na
+    int pivotTime = na
+    if not na(item)
+        level := item.level
+        ce := item.ce
+        stop := item.stop
+        target := na(item.risk) ? item.estimatedTarget : item.target
+        id := item.id
+        pivotTime := item.pivotTime
+    '{"event":"' + event + '","symbol":"' + syminfo.tickerid + '","interval":"' + timeframe.period
+         + '","time_close":' + jsonNum(time_close) + ',"candidate_id":' + jsonNum(id)
+         + ',"level_id":' + (na(pivotTime) ? "null" : '"' + str.tostring(pivotTime) + ":" + directionName(direction) + '"')
+         + ',"direction":"' + directionName(direction) + '","swept_level":' + jsonNum(level) + ',"ce":' + jsonNum(ce)
+         + ',"stop":' + jsonNum(stop) + ',"target":' + jsonNum(target)
+         + ',"target_basis":"' + (na(target) ? "unavailable" : not na(item.risk) ? "next_open" : "confirmation_close_estimate")
+         + '","regime":"' + regimeName(regime) + '","pressure_pct":' + jsonNum(pressure)
+         + ',"flip_age":' + jsonNum(flipAge) + ',"detail":"' + detail + '"}'
+
+emit(string event, Setup item, int direction, string detail) =>
+    if payloadAlerts and barstate.isrealtime
+        alert(eventPayload(event, item, direction, detail), alert.freq_all)
+
+method journal(Setup self, string event, string disposition, string reason, string context = "") =>
+    if journalLogs
+        float ceRisk = self.direction * (self.ce - self.stop)
+        float ceTarget = ceRisk > 0 ? self.ce + self.direction * targetR * ceRisk : na
+        log.info(eventPayload(event, self, self.direction, reason) + "|status=" + disposition + "|context=" + context
+             + "|displacement_at=" + jsonNum(self.displacementAt) + "|fvg_at=" + jsonNum(self.gapAt)
+             + "|break_at=" + jsonNum(self.breakAt) + "|fvg_top=" + jsonNum(self.top) + "|fvg_bottom=" + jsonNum(self.bottom)
+             + "|stop_distance_est=" + jsonNum(self.estimatedRisk) + "|entry=" + jsonNum(self.entry)
+             + "|stop_distance_actual=" + jsonNum(self.risk) + "|ce_hypothetical_target=" + jsonNum(ceTarget)
+             + "|ce_hypothetical_risk=" + jsonNum(ceRisk))
+
+method rejectPending(Setup self, string detail) =>
+    self.terminal := true
+    self.zoneDone := true
+    self.fadeZone(inactiveColor, true)
+    bool expired = detail == EXPIRED_NO_CONFIRM
+    string event = expired ? "expired" : "invalidated"
+    string reason = expired ? EXPIRED_NO_CONFIRM : INVALIDATED
+    self.journal(event, "reject", reason, detail)
+    emit(event, self, self.direction, detail)
+    if self.visible
+        self.zoneMark := barMarker(self.extreme, event == "expired" ? "Expired" : "Invalidated", inactiveColor)
+
+float atr = ta.atr(atrLength)
+float body = math.abs(close - open)
+bool bullBody = close > open and body >= atr * bodyMultiple
+bool bearBody = close < open and body >= atr * bodyMultiple
+bool bullGap = low > high[2] and low - high[2] >= atr * gapMultiple
+bool bearGap = high < low[2] and low[2] - high >= atr * gapMultiple
+float pivotHigh = ta.pivothigh(high, pivotLength, pivotLength)
+float pivotLow = ta.pivotlow(low, pivotLength, pivotLength)
+
+var float latestHigh = na
+var float latestLow = na
+var float priorHigh = na
+var float priorLow = na
+var int latestHighBar = na
+var int latestLowBar = na
+var int latestHighTime = na
+var int latestLowTime = na
+var int usedHighTime = na
+var int usedLowTime = na
+var Setup pending = na
+var Setup lastSetup = na
+var array<Setup> live = array.new<Setup>()
+var array<Setup> displayed = array.new<Setup>()
+var int sweepCount = 0
+var int confirmCount = 0
+var int passCount = 0
+var int rejectCount = 0
+var int executionSkips = 0
+var int sweepsToday = 0
+var int signalsToday = 0
+var int sinceSignalBar = na
+var int previousDay = na
+var string latestDecision = "—"
+var int latestDecisionId = na
+
+int localMinute = hour(time_close, sessionZone) * 60 + minute(time_close, sessionZone)
+bool inSessionOne = insideSession(sessionOne, localMinute)
+bool inSessionTwo = insideSession(sessionTwo, localMinute)
+int localDate = year(time_close, sessionZone) * 10000 + month(time_close, sessionZone) * 100 + dayofmonth(time_close, sessionZone)
+bool sweepEvent = false
+bool confirmedEvent = false
+bool passEvent = false
+
+if barstate.isconfirmed
+    if na(previousDay) or localDate != previousDay
+        sweepsToday := 0
+        signalsToday := 0
+        previousDay := localDate
+
+    if flipUp or flipDown
+        Setup noSetup = na
+        emit(flipUp ? "cusum_flip_long" : "cusum_flip_short", noSetup, regime, "")
+
+    // Track the CE chart window and next-open arm independently. The entry
+    // price is committed on the close of the next chart bar using its open.
+    int liveIndex = array.size(live) - 1
+    while liveIndex >= 0
+        Setup item = array.get(live, liveIndex)
+        int age = bar_index - item.confirmedBar
+        float rangeEnd = item.direction == 1 ? low : high
+        if age == 1
+            item.entry := open
+            item.risk := item.direction * (item.entry - item.stop)
+            string skip = riskReason(item.risk)
+            if skip == PASS
+                item.target := item.entry + item.direction * targetR * item.risk
+                item.journal("next_open", "fill", item.risk < tightStop ? "tight_stop" : "pass")
+                if item.visible
+                    item.openTradeDrawing()
+            else
+                item.tradeDone := true
+                executionSkips += 1
+                item.journal("next_open", "skip", skip)
+                if item.visible
+                    item.tradeMark := barMarker(item.entry, "Open skipped · " + skip, inactiveColor)
+
+        if not item.tradeDone
+            item.advanceTrade()
+            bool gapStop = item.direction * (open - item.stop) <= 0
+            bool gapTarget = item.direction * (open - item.target) >= 0
+            bool hitStop = item.direction == 1 ? low <= item.stop : high >= item.stop
+            bool hitTarget = item.direction == 1 ? high >= item.target : low <= item.target
+            if gapStop
+                item.tradeResult(open, "SL gap", bear)
+            else if gapTarget
+                item.tradeResult(item.target, "TP", bull)
+            else if hitStop
+                item.tradeResult(item.stop, "SL", bear)
+            else if hitTarget
+                item.tradeResult(item.target, "TP", bull)
+            else if age >= holdBars
+                item.tradeResult(close, "Time exit", inactiveColor)
+
+        // CE is a hypothetical arm, monitored only while its frozen zone is active.
+        bool closeInvalidates = item.direction * (close - item.extreme) < 0
+        bool touched = low <= item.ce and high >= item.ce
+        if not item.zoneDone
+            item.advanceZone()
+            if closeInvalidates or touched or age >= zoneBars
+                item.zoneDone := true
+                string event = closeInvalidates ? "invalidated" : touched ? "ce_touched" : "expired"
+                item.zoneStatus := closeInvalidates ? "INVALIDATED" : touched ? "FILLED CE" : "EXPIRED"
+                color ink = event == "ce_touched" ? directionColor(item.direction) : inactiveColor
+                item.fadeZone(ink, event != "ce_touched")
+                if item.visible
+                    if event == "ce_touched"
+                        item.ceMark := barMarker(item.ce, "Filled CE", ink)
+                    else
+                        item.zoneMark := barMarker(rangeEnd, item.zoneStatus, ink)
+                item.journal(event, "zone", event)
+                emit(event, item, item.direction, event)
+        else if item.zoneStatus == "FILLED CE" and age <= zoneBars and closeInvalidates
+            item.zoneStatus := "INVALIDATED"
+            item.fadeZone(inactiveColor, true)
+            if item.visible
+                item.zoneMark := barMarker(rangeEnd, item.zoneStatus, inactiveColor)
+            item.journal("invalidated", "zone", "invalidated")
+            emit("invalidated", item, item.direction, "after_ce_touch")
+
+        if (item.zoneDone and item.zoneStatus != "FILLED CE" or age >= zoneBars) and item.tradeDone
+            item.terminal := true
+            array.remove(live, liveIndex)
+        liveIndex -= 1
+
+    if not na(pivotHigh)
+        priorHigh := latestHigh
+        latestHigh := pivotHigh
+        latestHighBar := bar_index - pivotLength
+        latestHighTime := time[pivotLength]
+    if not na(pivotLow)
+        priorLow := latestLow
+        latestLow := pivotLow
+        latestLowBar := bar_index - pivotLength
+        latestLowTime := time[pivotLength]
+
+    // Match the source's crossing-series semantics when a pivot changes.
+    bool highSweep = latestLow > priorLow and close > latestHigh and close[1] <= latestHigh[1] and bullBody
+    bool lowSweep = latestHigh < priorHigh and close < latestLow and close[1] >= latestLow[1] and bearBody
+    highSweep := highSweep and (maxLevelAge == 0 or bar_index - latestHighBar <= maxLevelAge)
+         and (not deduplicate or na(usedHighTime) or usedHighTime != latestHighTime)
+    lowSweep := lowSweep and (maxLevelAge == 0 or bar_index - latestLowBar <= maxLevelAge)
+         and (not deduplicate or na(usedLowTime) or usedLowTime != latestLowTime)
+
+    if not na(pending)
+        string pendingFailure = PASS
+        string detail = ""
+        if bar_index - pending.sweptBar > reversalBars
+            pendingFailure := EXPIRED_NO_CONFIRM
+            detail := "expired_no_confirm"
+        else if invalidatePending and pending.direction * (close - pending.extreme) < 0
+            pendingFailure := INVALIDATED
+            detail := "close_beyond_sweep"
+        else if highSweep or lowSweep
+            pendingFailure := INVALIDATED
+            detail := "superseded_by_new_sweep"
+        if pendingFailure != PASS
+            pending.rejectPending(detail)
+            rejectCount += 1
+            latestDecision := "REJECT · " + pendingFailure + (detail == "superseded_by_new_sweep" ? " (superseded)" : "")
+            latestDecisionId := pending.id
+            pending := na
+
+    if highSweep or lowSweep
+        sweepEvent := true
+        sweepCount += 1
+        sweepsToday += 1
+        if highSweep
+            usedHighTime := latestHighTime
+        else
+            usedLowTime := latestLowTime
+        pending := Setup.new(sweepCount, highSweep ? -1 : 1, highSweep ? latestHighTime : latestLowTime,
+             highSweep ? latestHigh : latestLow, bar_index, highSweep ? high : low,
+             highSweep ? latestLowTime : latestHighTime, highSweep ? latestLow : latestHigh)
+        lastSetup := pending
+        displayed.makeRoom()
+        pending.openDrawing()
+        array.push(displayed, pending)
+        pending.journal("sweep_setup", "pending", "")
+        emit("sweep_setup", pending, pending.direction, "")
+
+    if not na(pending)
+        pending.advanceZone()
+        int age = bar_index - pending.sweptBar
+        bool displacement = pending.direction == 1 ? bullBody : bearBody
+        bool gap = pending.direction == 1 ? bullGap : bearGap
+        bool breaksStructure = pending.direction == 1 ? close > pending.breakLevel and close[1] <= pending.breakLevel :
+             close < pending.breakLevel and close[1] >= pending.breakLevel
+        if displacement and age > 0 and (not orderTolerant or na(pending.displacementAt))
+            pending.displacementAt := time
+        if breaksStructure and age > 0 and (not orderTolerant or na(pending.breakAt))
+            pending.breakAt := time
+        if gap and (age > 0 or legacyFvgCarry and not orderTolerant) and (not orderTolerant or na(pending.gapAt))
+            pending.gapAt := time
+            pending.top := pending.direction == 1 ? low : low[2]
+            pending.bottom := pending.direction == 1 ? high[2] : high
+
+        bool checklistDone = not na(pending.displacementAt) and not na(pending.gapAt) and not na(pending.breakAt)
+        bool sameBarDone = displacement and breaksStructure and (gap or legacyFvgCarry and not na(pending.gapAt))
+        if age > 0 and (orderTolerant ? checklistDone : sameBarDone)
+            confirmedEvent := true
+            confirmCount += 1
+            pending.ce := math.avg(pending.top, pending.bottom)
+            // The structure stop is final at confirmation. The close-to-stop
+            // distance screens the signal using information available then.
+            pending.stop := pending.extreme - pending.direction * atr * stopBuffer
+            pending.estimatedRisk := pending.direction * (close - pending.stop)
+            pending.estimatedTarget := pending.estimatedRisk > 0 ? close + pending.direction * targetR * pending.estimatedRisk : na
+            string rejection = switch
+                cusumMode != "Off" and regime == -pending.direction => CUSUM_OPPOSING
+                cusumMode == "PriorFlipRequired" and (regime != pending.direction or na(flipAge) or flipAge > maxFlipAge) => CUSUM_STALE
+                filterSession and not (inSessionOne or inSessionTwo) => OUTSIDE_SESSION
+                dailyCap > 0 and signalsToday >= dailyCap => DAILY_CAP
+                not na(sinceSignalBar) and bar_index - sinceSignalBar <= signalCooldown => COOLDOWN
+                => riskReason(pending.estimatedRisk)
+            latestDecisionId := pending.id
+            if rejection == PASS
+                passEvent := true
+                passCount += 1
+                signalsToday += 1
+                sinceSignalBar := bar_index
+                pending.confirmedBar := bar_index
+                pending.confirmDrawing()
+                array.push(live, pending)
+                latestDecision := pending.estimatedRisk < tightStop ? "PASS · tight stop (estimate)" : "PASS"
+                pending.journal("confirmation", "pass", pending.estimatedRisk < tightStop ? "tight_stop" : "pass")
+                emit("confirmation_pass", pending, pending.direction, pending.estimatedRisk < tightStop ? "tight_stop" : "")
+            else
+                rejectCount += 1
+                pending.terminal := true
+                pending.zoneDone := true
+                pending.fadeZone(inactiveColor, true)
+                latestDecision := "REJECT · " + rejection
+                pending.journal("confirmation", "reject", rejection)
+            pending := na
+
+// The event series count the event's own close date. Unresolved candidates
+// remain in the reconciliation until a terminal candidate decision exists.
+int unresolved = na(pending) ? 0 : 1
+plot(sweepEvent ? 1 : 0, "Sweep event", display = display.data_window)
+plot(confirmedEvent ? 1 : 0, "Technical confirmation event", display = display.data_window)
+plot(passEvent ? 1 : 0, "Confirmation pass event", display = display.data_window)
+plot(sweepCount, "Cumulative sweeps", display = display.data_window)
+plot(confirmCount, "Cumulative technical confirmations", display = display.data_window)
+plot(passCount, "Cumulative confirmation passes", display = display.data_window)
+plot(rejectCount, "Cumulative candidate rejects", display = display.data_window)
+plot(unresolved, "Pending candidate decisions", display = display.data_window)
+plot(executionSkips, "Next-open skips", display = display.data_window)
+
+alertcondition(flipUp, "CUSUM flip long", "CUSUM flip long. Regime BULL. See Any alert() function call for the dynamic payload.")
+alertcondition(flipDown, "CUSUM flip short", "CUSUM flip short. Regime BEAR. See Any alert() function call for the dynamic payload.")
+
+var table dashboard = table.new(position.top_right, 2, 17)
+row(int index, string title, string value, color ink) =>
+    color bg = color.new(panelColor, dashboardTransparency)
+    table.cell(dashboard, 0, index, title, bgcolor = bg, text_color = labelText, text_halign = text.align_left, text_size = size.small)
+    table.cell(dashboard, 1, index, value, bgcolor = bg, text_color = ink, text_halign = text.align_left, text_size = size.small)
+
+if barstate.islast
+    Setup shown = pending
+    if na(shown)
+        shown := array.size(live) > 0 ? array.get(live, array.size(live) - 1) : lastSetup
+    bool hasSetup = not na(shown)
+    bool working = array.size(live) > 0 and na(pending)
+    bool awaitingOpen = working and na(shown.entry)
+    string state = not na(pending) ? "PENDING" : awaitingOpen ? "CONFIRMED" : working ?
+         (not shown.zoneDone ? "IN WINDOW" : "CONFIRMED · " + shown.zoneStatus) : "IDLE"
+    float shownRisk = hasSetup ? nz(shown.risk, shown.estimatedRisk) : na
+    float shownTarget = hasSetup ? (na(shown.risk) ? shown.estimatedTarget : shown.target) : na
+    float costR = shownRisk > 0 ? roundTripCost / shownRisk : na
+    string sessionText = not filterSession ? "Filter off" : inSessionOne ? "Session 1" : inSessionTwo ? "Session 2" : "Outside"
+    float conversion = sweepCount > 0 ? 100.0 * passCount / sweepCount : na
+    row(0, "CUSUM regime", regimeName(regime) + " · " + cusumMode, regimeInk)
+    row(1, "Pressure / flip age", number(pressure) + "% / " + number(flipAge) + " bars", labelText)
+    row(2, "State", state, labelText)
+    row(3, "Direction", hasSetup ? directionName(shown.direction) : "—", hasSetup ? directionColor(shown.direction) : labelText)
+    row(4, "Swept level", hasSetup ? price(shown.level) : "—", labelText)
+    row(5, "FVG CE · hypothetical", hasSetup ? price(shown.ce) : "—", labelText)
+    row(6, "Stop", hasSetup ? price(shown.stop) : "—", labelText)
+    row(7, "Target" + (na(shownRisk) or not na(shown.risk) ? "" : " · close est."), price(shownTarget), labelText)
+    row(8, "Stop $ / unit", number(shownRisk) + (shownRisk > 0 and shownRisk < tightStop ? " · tight" : "")
+         + (not na(shownRisk) and na(shown.risk) ? " · close est." : ""), labelText)
+    row(9, "Cost_R · round trip", na(costR) ? "—" : number(costR) + "R" + (na(shown.risk) ? " est." : "")
+         + " (" + number(roundTripCost) + " $/unit)", labelText)
+    row(10, "Session", sessionText + " · " + sessionZone, labelText)
+    row(11, "Signals today", str.tostring(signalsToday) + "/" + (dailyCap == 0 ? "∞" : str.tostring(dailyCap)), labelText)
+    row(12, "Candidates today", str.tostring(sweepsToday), labelText)
+    row(13, "Last candidate decision", na(latestDecisionId) ? "—" : "#" + str.tostring(latestDecisionId) + " " + latestDecision, labelText)
+    row(14, "Sweeps / confirm / pass", str.tostring(sweepCount) + " / " + str.tostring(confirmCount) + " / " + str.tostring(passCount), labelText)
+    row(15, "Reject / pending / pass %", str.tostring(rejectCount) + " / " + str.tostring(unresolved) + " / " + number(conversion) + "%", labelText)
+    row(16, "Win probability", "uncalibrated", labelText)
