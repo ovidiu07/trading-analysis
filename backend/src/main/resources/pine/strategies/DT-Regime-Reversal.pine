@@ -1,0 +1,587 @@
+//@version=6
+// DTRR-v1.0 | OANDA:XAUUSD 5m. See research/dtrr/README.md.
+// For ML Export use the ML declaration preset (10M / 1000), or change Properties.
+// Zero tester commission. Label costs are per unit, round trip. volume_type=unknown.
+// 2025–26 has already been seen. Screening only. Validate on new forward data.
+strategy("DT Regime Reversal v1.0", overlay=true, pyramiding=1, initial_capital=10000,
+     margin_long=1, margin_short=1, commission_type=strategy.commission.cash_per_contract,
+     commission_value=0, calc_on_every_tick=false, calc_on_order_fills=false,
+     process_orders_on_close=false, close_entries_rule="ANY", max_boxes_count=500, max_labels_count=500)
+
+mode = input.string("Trade", "Mode", options=["Trade", "ML Export"])
+ml = mode == "ML Export"
+const string E = "Engines"
+look = input.int(100, "CusumLookback", minval=2, group=E)
+k = input.float(0.5, "CusumSlackK", minval=0, group=E)
+h = input.float(4, "CusumThresholdH", minval=0.01, group=E)
+fast = input.int(21, "EmaFast", minval=1, group=E)
+slow = input.int(50, "EmaSlow", minval=1, group=E)
+sb = input.int(5, "SlopeBars", minval=1, maxval=500, group=E)
+rl = input.int(14, "RsiLen", minval=2, group=E)
+al = input.int(14, "AtrLen", minval=1, group=E)
+decN = input.int(3, "DecayBars", minval=1, group=E)
+smooth = input.int(5, "DispSmooth", minval=1, group=E)
+threshold = input.float(0.40, "DispThreshold", minval=0.001, group=E)
+bodyMin = input.float(0.8, "BodyAtrMin", minval=0, group=E)
+htf = input.bool(false, "Log closed 1h bias", group=E)
+const string G = "Decision and timing"
+window = input.int(12, "ConfirmWindowBars", minval=1, group=G)
+minScore = input.float(70, "ScoreThreshold", minval=0, maxval=100, group=G)
+needRegime = input.bool(true, "RequireCusum", group=G)
+needTrigger = input.bool(true, "RequireTrigger", group=G)
+tz = input.string("Europe/Bucharest", "Timezone", group=G)
+sess1 = input.session("0900-1200", "Session1", group=G)
+sess2 = input.session("1530-1830", "Session2", group=G)
+cap = input.int(1, "MaxTradesPerDay", minval=1, group=G)
+cool = input.int(24, "CooldownBars", minval=0, group=G)
+cut = input.string("1830", "TimeExit", group=G)
+invalid = input.bool(false, "Exit through flip price", group=G)
+const string R = "Geometry and per-unit costs"
+floorUsd = input.float(4.80, "StopMinUsd", minval=0.001, group=R)
+ceilUsd = input.float(12, "StopMaxUsd", minval=0.001, group=R)
+mult = input.float(1.5, "StopAtrMult", minval=0.001, group=R)
+rr = input.float(1.5, "RR", minval=0.01, group=R)
+risk = input.float(50, "RiskUsd", minval=0, group=R)
+stepQty = input.float(0.01, "Qty step", minval=0.00001, group=R)
+minQty = input.float(0.01, "Min qty", minval=0, group=R)
+spread = input.float(0.43, "SpreadUsd", minval=0, group=R)
+fee = input.float(0.03, "CommissionUsd", minval=0, group=R)
+slip = input.float(0.02, "SlippageUsd", minval=0, group=R)
+cost = spread + fee + slip
+const string D = "Decision dates • local YYYYMMDD • end exclusive"
+tr0 = input.int(20160101, "Train start", group=D)
+tr1 = input.int(20230101, "Train end", group=D)
+va0 = input.int(20230101, "Validation start", group=D)
+va1 = input.int(20250101, "Validation end", group=D)
+te0 = input.int(20250101, "Test start", group=D)
+te1 = input.int(20270101, "Test end", group=D)
+subset = input.string("All", "Export decisions", options=["All","train","val","test"], group=D)
+const string V = "Chart"
+zones = input.bool(true, "ShowZones", group=V)
+preview = input.bool(true, "ShowPreview", group=V)
+keep = input.int(10, "MaxZonesShown", minval=1, maxval=95, group=V)
+band = input.float(0.1, "EntryBandAtr", minval=0, group=V)
+green = input.color(#0ba178, "TpZoneColor", group=V)
+red = input.color(#dc5064, "SlZoneColor", group=V)
+blue = input.color(#8098b5, "EntryZoneColor", group=V)
+fillAlpha = input.int(85, "SL / TP transparency", minval=0, maxval=100, group=V)
+borderAlpha = input.int(40, "Border transparency", minval=0, maxval=100, group=V)
+entryAlpha = input.int(70, "Entry transparency", minval=0, maxval=100, group=V)
+tpInk = input.color(#0b9972, "TpLabelColor", group=V)
+slInk = input.color(#dc5064, "SlLabelColor", group=V)
+enInk = input.color(#839abd, "EntryLabelColor", group=V)
+font = input.string("small", "Label size", options=["tiny","small","normal","large"], group=V)
+shade = input.bool(true, "Regime shading", group=V)
+marksW = input.bool(false, "WATCH markers", group=V)
+marksC = input.bool(false, "CONFIRM markers", group=V)
+trailLine = input.bool(false, "Show ATR trail (visual only)", group=V)
+jsonAlert = input.bool(false, "Live entry JSON", group=V)
+watchAlert = input.bool(false, "Watch alert", group=V)
+confirmAlert = input.bool(false, "Confirm alerts", group=V)
+const string P = "Dashboard • calibration"
+pos = input.string(position.top_right, "Position", options=[position.top_right,position.bottom_right,position.top_left,position.bottom_left], group=P)
+calib = input.string("Uncalibrated (score/100)", "CalibMode", options=["Uncalibrated (score/100)", "Empirical bins", "ML model"], group=P)
+reserved = input.string("", "ML coefficients (disabled in v1)", active=false, group=P)
+lowInk = input.color(#fe6571, "Below 40%", group=P)
+midInk = input.color(#f2bc62, "40–55%", group=P)
+highInk = input.color(#34d7a2, "Above 55%", group=P)
+x0 = input.float(50, "Score 1", minval=0, maxval=100, inline="b0", group=P)
+y0 = input.float(-1, "Win %", minval=-1, maxval=100, inline="b0", group=P)
+x1 = input.float(60, "Score 2", minval=0, maxval=100, inline="b1", group=P)
+y1 = input.float(-1, "Win %", minval=-1, maxval=100, inline="b1", group=P)
+x2 = input.float(70, "Score 3", minval=0, maxval=100, inline="b2", group=P)
+y2 = input.float(-1, "Win %", minval=-1, maxval=100, inline="b2", group=P)
+x3 = input.float(80, "Score 4", minval=0, maxval=100, inline="b3", group=P)
+y3 = input.float(-1, "Win %", minval=-1, maxval=100, inline="b3", group=P)
+x4 = input.float(90, "Score 5", minval=0, maxval=100, inline="b4", group=P)
+y4 = input.float(-1, "Win %", minval=-1, maxval=100, inline="b4", group=P)
+
+f(float x) => na(x) ? "NA" : str.tostring(x, "0.0000")
+n(int x) => na(x) ? "NA" : str.tostring(x)
+bit(bool b) => b ? "1" : "0"
+px(float x) => str.tostring(x, format.mintick)
+clip(float x, float a, float b) => math.min(b, math.max(a,x))
+div(float a, float b) => b == 0 ? 0.0 : a/b
+mins(string s, int off) =>
+    int hh = int(str.tonumber(str.substring(s,off,off+2)))
+    int mm = int(str.tonumber(str.substring(s,off+2,off+4)))
+    if na(hh) or na(mm) or hh < 0 or hh > 23 or mm < 0 or mm > 59
+        runtime.error("Expected HHMM")
+    hh*60 + mm
+sinceStart(string s, int m) =>
+    int a = mins(s,0)
+    int b = mins(s,5)
+    int delta = (m-a+1440)%1440
+    a == b or delta < (b-a+1440)%1440 ? delta : -1
+var int endMin = mins(cut,0)
+if barstate.isfirst
+    if floorUsd > ceilUsd or tr0 >= tr1 or tr1 > va0 or va0 >= va1 or va1 > te0 or te0 >= te1
+        runtime.error("Check stop limits and ordered date intervals")
+    if ml and strategy.initial_capital < 10000000
+        runtime.error("ML Export needs the ML preset or Properties: capital 10000000, pyramiding 1000")
+    if calib == "Empirical bins" and (not (x0<x1 and x1<x2 and x2<x3 and x3<x4) or math.min(y0,y1,y2,y3,y4)<0)
+        runtime.error("Provide five increasing scores and measured win percentages")
+
+// Three boxes, three right-edge captions. Only a filled pass joins history.
+type Zone
+    array<box> boxes
+    array<label> tags
+    bool alive = true
+method erase(Zone z) =>
+    for b in z.boxes
+        box.delete(b)
+    for t in z.tags
+        label.delete(t)
+    z.alive := false
+method extendTo(Zone z, int x) =>
+    for b in z.boxes
+        box.set_right(b,x)
+    for t in z.tags
+        label.set_x(t,x)
+method stripe(Zone z, float a, float b, float at, string caption, color tint, color ink, int alpha, bool ghost) =>
+    z.boxes.push(box.new(bar_index,math.max(a,b),bar_index+1,math.min(a,b),border_color=color.new(tint,ghost ? 70 : borderAlpha),border_style=ghost ? line.style_dashed : line.style_solid,bgcolor=color.new(tint,ghost ? 94 : alpha)))
+    z.tags.push(label.new(bar_index+1,at,caption+" "+px(at),style=label.style_label_left,color=color.new(#111927,ghost ? 45 : 10),textcolor=ink,size=font))
+newZone(float price, int d, float dist, float atr0, bool ghost) =>
+    Zone z = Zone.new(array.new<box>(),array.new<label>())
+    float target = price + d*dist*rr
+    float stop = price - d*dist
+    z.stripe(price,target,target,"TP "+str.tostring(rr)+"R",green,tpInk,fillAlpha,ghost)
+    z.stripe(price,stop,stop,"SL",red,slInk,fillAlpha,ghost)
+    z.stripe(price-band*atr0,price+band*atr0,price,ghost ? "Preview" : "Entry",blue,enInk,entryAlpha,ghost)
+    z
+var history = array.new<Zone>()
+var Zone ghostZone = na
+
+// Races continue beyond the primary exit. A stop wins any OHLC tie.
+// Intrabar B touches cannot claim a high/low that may precede the limit fill.
+type Race
+    float price
+    int first
+    array<int> hits
+    array<float> returnsR
+    float mfe = 0
+    float mae = 0
+    int outcome = na
+    int exitTime = na
+    float exitPrice = na
+    int held = na
+    float gross = na
+    bool ambiguous = false
+    bool done = false
+race(float price) => Race.new(price,bar_index,array.new<int>(6),array.new<float>(6))
+method advance(Race a, int d, float dist, bool flat, bool touch) =>
+    int age = bar_index-a.first+1
+    float best = d*((d>0 ? high : low)-a.price)/dist
+    float worst = d*((d>0 ? low : high)-a.price)/dist
+    float last = d*(close-a.price)/dist
+    float start = touch ? 0 : d*(open-a.price)/dist
+    float gain = touch ? math.max(0,last) : best
+    bool stopped = worst <= -1
+    if na(a.outcome)
+        a.mfe := math.max(a.mfe,gain)
+        a.mae := math.max(a.mae,-worst)
+        if stopped or gain >= rr or flat
+            a.outcome := stopped ? -1 : gain >= rr ? 1 : 0
+            a.gross := stopped ? math.min(-1,start) : gain >= rr ? math.max(rr,start) : last
+            a.exitTime := time_close
+            a.exitPrice := a.price+d*dist*a.gross
+            a.held := age
+            a.ambiguous := stopped and best >= rr
+    bool finished = true
+    for j = 0 to 5
+        if na(a.returnsR.get(j))
+            float level = (j+1)*0.5
+            bool won = not stopped and gain >= level
+            if stopped or won or flat
+                a.returnsR.set(j,(stopped ? math.min(-1,start) : won ? math.max(level,start) : last)-cost/dist)
+                if won
+                    a.hits.set(j,age)
+            else
+                finished := false
+    a.done := finished and not na(a.outcome)
+raceText(Race a, string suffix) =>
+    string s = ""
+    for j = 0 to 5
+        string key = str.tostring((j+1)*5,"00")+suffix
+        int bars = na(a) ? na : a.hits.get(j)
+        s += ";hit_"+key+"="+(na(a) ? "NA" : bit(not na(bars)))+";bars_to_"+key+"="+n(bars)+";net_R_at_"+key+"="+(na(a) ? "NA" : f(a.returnsR.get(j)))
+    s
+
+type Sample
+    int seq
+    string key
+    int decision
+    int d
+    float dist
+    float limitB
+    float flip
+    float atr0
+    int deadline
+    bool passed
+    Race a = na
+    Race b = na
+    Zone zone = na
+    float up60 = 0
+    float down60 = 0
+    bool catchup = false
+    bool bExpired = false
+    bool marked = false
+
+method labels(Sample c) =>
+    Race a = c.a
+    Race b = c.b
+    string s = "v=DTRR-v1.0;seq="+n(c.seq)+";outcome_primary="+n(a.outcome)+";exit_time="+n(a.exitTime)+";exit_price="+f(a.exitPrice)+";bars_held="+n(a.held)
+    s += ";entry="+f(a.price)+";stop="+f(a.price-c.d*c.dist)+";gross_R_primary="+f(a.gross)+";net_R_primary="+f(a.gross-cost/c.dist)
+    s += ";mfe_R="+f(a.mfe)+";mae_R="+f(a.mae)+";mfe_R_60bars="+f(c.up60)+";mae_R_60bars="+f(c.down60)+";ambiguous="+bit(a.ambiguous)+";catchup="+bit(c.catchup)
+    s += raceText(a,"")+";filled_b="+bit(not na(b))+";fill_bars_b="+(na(b) ? "NA" : n(b.first-c.decision))+";fill_bar_b="+(na(b) ? "NA" : n(b.first))+";fill_price_b="+(na(b) ? "NA" : f(b.price))+";ambiguous_b="+(na(b) ? "NA" : bit(b.ambiguous))
+    s + raceText(b,"_b")
+
+float atr = ta.atr(al)
+var activeSamples = array.new<Sample>()
+var int exported = 0
+var int submitted = 0
+var int mismatches = 0
+var float trailing = na
+bool longFill = false
+bool shortFill = false
+bool busy = false
+if barstate.isconfirmed
+    if not na(ghostZone)
+        ghostZone.erase()
+        ghostZone := na
+    int i = activeSamples.size()-1
+    while i >= 0
+        Sample c = activeSamples.get(i)
+        int age = bar_index-c.decision
+        int d = c.d
+        bool nativeClosed = not ml and strategy.closedtrades > 0 and strategy.closedtrades.entry_id(strategy.closedtrades-1) == c.key
+        bool missing = not ml and not nativeClosed and strategy.position_size == 0
+        if missing
+            activeSamples.remove(i)
+            i -= 1
+            continue
+        if age == 1
+            if ml
+                int latest = strategy.opentrades-1
+                if latest<0 or strategy.opentrades.entry_id(latest)!=c.key or strategy.opentrades.entry_comment(latest)!=c.key
+                    mismatches += 1
+            float actual = ml ? open : nativeClosed ? strategy.closedtrades.entry_price(strategy.closedtrades-1) : strategy.position_avg_price
+            c.a := race(actual)
+            if c.passed
+                longFill := d == 1
+                shortFill := d == -1
+                if zones
+                    if history.size() >= keep
+                        Zone old = history.shift()
+                        old.erase()
+                    c.zone := newZone(actual,d,c.dist,c.atr0,false)
+                    history.push(c.zone)
+                if not ml
+                    trailing := actual-d*c.dist
+                    if jsonAlert and barstate.isrealtime
+                        alert('{"event":"entry","features":"'+c.key+'"}',alert.freq_once_per_bar_close)
+        bool flat = time_close >= c.deadline or (invalid and d*(close-c.flip)<0)
+        Race a = c.a
+        if ml
+            if not a.done
+                a.advance(d,c.dist,flat,false)
+            if age <= 60
+                c.up60 := math.max(c.up60,d*((d>0 ? high : low)-a.price)/c.dist)
+                c.down60 := math.max(c.down60,-d*((d>0 ? low : high)-a.price)/c.dist)
+            if age <= 24 and d*(close-c.flip)<0
+                c.catchup := true
+            bool intrabar = false
+            if na(c.b) and not c.bExpired
+                if d*((d>0 ? low : high)-c.limitB)<=0
+                    intrabar := d*(open-c.limitB)>0
+                    c.b := race(intrabar ? c.limitB : open)
+                else if age >= 6 or flat
+                    c.bExpired := true
+            if not na(c.b) and not c.b.done
+                c.b.advance(d,c.dist,flat,intrabar)
+        else
+            if not nativeClosed
+                float linePrice = close-d*mult*atr
+                trailing := d>0 ? math.max(trailing,linePrice) : math.min(trailing,linePrice)
+                if flat
+                    strategy.close(c.key,comment="Flat #"+n(c.seq),immediately=true)
+            if nativeClosed or flat
+                a.exitPrice := nativeClosed ? strategy.closedtrades.exit_price(strategy.closedtrades-1) : close
+                a.gross := d*(a.exitPrice-a.price)/c.dist
+                a.outcome := 0
+        if c.passed and na(a.outcome)
+            busy := true
+        if not c.marked and not na(c.zone) and c.zone.alive
+            c.zone.extendTo(math.max(c.decision+2,bar_index))
+            if not na(a.outcome)
+                c.marked := true
+                c.zone.tags.push(label.new(bar_index,a.exitPrice,str.tostring(a.gross,"#.##")+"R",style=label.style_label_right,color=a.gross>0 ? green : red,textcolor=color.white,size=font))
+        bool mature = ml ? age>=60 and a.done and (c.bExpired or (not na(c.b) and c.b.done)) : not na(a.outcome)
+        if mature
+            if ml
+                strategy.close(c.key,comment=c.labels(),immediately=true,disable_alert=true)
+                exported += 1
+            activeSamples.remove(i)
+        i -= 1
+
+// All model inputs below use only completed bars. No later fills or outcomes
+// belong in the frozen entry string. Logs of prior decisions use pre-row counts.
+int hh = hour(time_close,tz)
+int mm = minute(time_close,tz)
+int minuteDay = hh*60+mm
+int yy = year(time_close,tz)
+int mo = month(time_close,tz)
+int dd = dayofmonth(time_close,tz)
+int dateKey = yy*10000+mo*100+dd
+int split = dateKey>=tr0 and dateKey<tr1 ? 0 : dateKey>=va0 and dateKey<va1 ? 1 : dateKey>=te0 and dateKey<te1 ? 2 : 3
+string part = split==0 ? "train" : split==1 ? "val" : split==2 ? "test" : "other"
+int m1 = sinceStart(sess1,minuteDay)
+int m2 = sinceStart(sess2,minuteDay)
+int sess = m1>=0 ? 1 : m2>=0 ? 2 : 0
+int elapsed = sess==0 ? na : sess==1 ? m1 : m2
+bool inside = sess!=0 and minuteDay<endMin
+int deadline = timestamp(tz,yy,mo,dd+(minuteDay>=endMin ? 1 : 0),int(endMin/60),endMin%60)
+var float dayO = na
+var float dayH = na
+var float dayL = na
+var int trades = 0
+var int today = 0
+if barstate.isconfirmed
+    if barstate.isfirst or dateKey!=dateKey[1]
+        dayO := open
+        dayH := high
+        dayL := low
+        trades := 0
+        today := 0
+    dayH := math.max(dayH,high)
+    dayL := math.min(dayL,low)
+
+float r = close>0 and close[1]>0 ? math.log(close/close[1]) : na
+float mu = ta.sma(r,look)
+float sd = ta.stdev(r,look)
+float z = div(r-mu,sd)
+float ef = ta.ema(close,fast)
+float es = ta.ema(close,slow)
+float slope = clip(div(ef-ef[sb],atr),-2,2)/2
+float crsi = nz((ta.rsi(close,rl)-50)/50)
+float mom = (slope+crsi)/2
+bool utcReset = ta.change(int(time/86400000))!=0
+float vwap = ta.vwap(hlc3,barstate.isfirst or utcReset)
+float cci = clip(nz(ta.cci(close,20))/200,-1,1)
+float roc = ta.roc(close,10)
+float rocsd = ta.stdev(roc,100)
+float rc = clip(div(roc,2*rocsd),-1,1)
+float bb = clip(div(close-ta.sma(close,20),2*ta.stdev(close,20)),-1,1)
+float osc = (crsi+cci+rc+bb)/4
+float body = div(math.abs(close-open),atr)
+float span = high-low
+float raw = 0.7*osc+0.3*math.sign(close-open)*math.min(body,1.5)/1.5
+float disp = ta.ema(raw,smooth)
+float atrRank = ta.percentrank(atr,100)
+float rangeRank = ta.percentrank(span,100)
+float rv = ta.stdev(r,20)
+hourData() =>
+    float avg = ta.ema(close,50)
+    [time_close,int(math.sign(close-avg)),clip(div(avg-avg[sb],ta.atr(al)),-2,2)/2]
+[ht,tendency,hs] = request.security(syminfo.tickerid,"60",hourData(),gaps=barmerge.gaps_on,lookahead=barmerge.lookahead_off)
+var int bias = na
+var float hslope = na
+if htf and barstate.isconfirmed and not na(ht) and ht<=time_close
+    bias := tendency
+    hslope := hs
+bool ready = bar_index >= math.max(look,fast+sb-1,slow-1,rl,al+99,109+smooth-1,decN+1) and atr>0 and not na(disp) and not na(z) and not na(atrRank)
+var float sp = 0
+var float sn = 0
+var int regime = 0
+var int flipBar = na
+var int flipTime = na
+var float flipPrice = na
+var bool pending = false
+var bool locked = false
+bool flip = false
+if barstate.isconfirmed and ready
+    sp := math.max(0,sp+z-k)
+    sn := math.min(0,sn+z+k)
+    int nextReg = sp>=h ? 1 : sn<=-h ? -1 : regime
+    if nextReg!=regime
+        regime := nextReg
+        flip := true
+        flipBar := bar_index
+        flipTime := time_close
+        flipPrice := close
+        sp := 0
+        sn := 0
+        pending := true
+        locked := false
+float pressure = math.sign(sp+sn)*clip(math.max(sp,-sn)/h,0,1)*100
+int ageFlip = bar_index-flipBar
+bool fall = math.sum(mom<mom[1] ? 1 : 0,decN)==decN
+bool rise = math.sum(mom>mom[1] ? 1 : 0,decN)==decN
+bool peak = close>=ta.highest(close,20)
+bool trough = close<=ta.lowest(close,20)
+bool crossDn = ta.crossunder(crsi,0)
+bool crossUp = ta.crossover(crsi,0)
+bool decay = regime==1 and ((fall and peak) or crossDn) or regime==-1 and ((rise and trough) or crossUp)
+bool impUp = ta.crossover(disp,threshold)
+bool impDn = ta.crossunder(disp,-threshold)
+int impulseAge = ta.barssince(impUp or impDn)
+bool high3 = ta.lowest(disp,3)>threshold
+bool low3 = ta.highest(disp,3)<-threshold
+var int fading = 0
+var int recovering = 0
+if barstate.isconfirmed
+    fading := disp<disp[1] and (high3[1] or fading>0) ? fading+1 : 0
+    recovering := disp>disp[1] and (low3[1] or recovering>0) ? recovering+1 : 0
+bool exhausted = regime==1 and fading>=3 or regime==-1 and recovering>=3
+bool watch = decay or exhausted
+var int decayStart = na
+var int decayTime = na
+var int exhaustStart = na
+if barstate.isconfirmed
+    if decay and (not decay[1] or flip)
+        decayStart := bar_index
+        decayTime := time_close
+    if exhausted and (not exhausted[1] or flip)
+        exhaustStart := bar_index
+
+int direction = regime==0 ? int(math.sign(pressure)) : regime
+bool trigger = direction!=0 and body>=bodyMin and direction*(close-open)>0 and direction*disp>0
+float rs = regime==direction and regime!=0 ? 40 : regime==0 and direction*pressure>0 ? 20 : 0
+float ms = 30*clip(0.5+0.5*direction*mom,0,1)
+float ds = 30*clip(0.5+0.5*direction*disp/threshold,0,1)
+float score = rs+ms+ds
+float baseDist = mult*atr
+float dist = math.max(floorUsd,baseDist)
+float qty = math.floor(div(risk,dist*stepQty))*stepQty
+bool tiny = qty<=0 or qty<minQty
+float costR = div(cost,dist)
+bool fired = pending and inside and trigger and ageFlip<=window
+bool expired = pending and ageFlip>=window and not fired
+bool candidate = barstate.isconfirmed and ready and (flip or fired or expired)
+var int lastDecision = na
+var int lastEntry = na
+bool cooling = not na(lastEntry) and bar_index-lastEntry<cool
+bool blocked = locked or busy or cooling
+int fail = expired ? 8 : score<minScore ? 1 : needRegime and regime!=direction ? 2 : needTrigger and not trigger ? 3 : not inside ? 4 : trades>=cap ? 5 : blocked ? 6 : dist>ceilUsd ? 7 : tiny ? 9 : 0
+bool passed = candidate and fail==0
+bool selected = not ml or subset=="All" or subset==part
+var int seq = 0
+var int total = 0
+var counts = array.new<int>(10,0)
+var samples = array.new<int>(4,0)
+var passes = array.new<int>(4,0)
+bump(array<int> a, int j) => a.set(j,a.get(j)+1)
+var string state = "TREND"
+var int startState = 0
+int stateAge = bar_index-startState
+if candidate
+    seq += 1
+    if selected
+        total += 1
+        bump(counts,fail)
+        bump(samples,split)
+        if passed
+            bump(passes,split)
+    if selected and (ml or passed)
+        // Freeze once. The ID and comment are byte-for-byte identical.
+        string key = "v=DTRR-v1.0;seq="+n(seq)+";pass="+bit(passed)+";fail="+n(fail)+";dir="+n(direction)+";score="+f(score)+";rs="+f(rs)+";ms="+f(ms)+";ds="+f(ds)
+        key += ";decision_time="+n(time_close)+";dow="+n(dayofweek(time_close,tz))+";hour="+n(hh)+";minute="+n(mm)+";session="+n(sess)+";minutes_since_session_start="+n(elapsed)+";split="+part
+        key += ";kind="+(expired ? "no_trigger" : flip ? "flip" : "trigger")+";trigger="+bit(trigger)+";locked="+bit(locked)+";cooldown="+bit(cooling)+";busy="+bit(busy)+";qty_zero="+bit(tiny)
+        key += ";state_age="+n(flip ? 0 : stateAge)+";bars_since_flip="+n(ageFlip)+";window_index="+n(ageFlip)+";flip_time="+n(flipTime)+";flip_price="+f(flipPrice)
+        key += ";regime="+n(regime)+";pressure_signed="+f(pressure)+";sPos="+f(sp)+";sNeg="+f(sn)+";flip_price_dist_atr="+f((close-flipPrice)/atr)
+        key += ";slope_norm="+f(slope)+";crsi="+f(crsi)+";momentum="+f(mom)+";decay_flag="+bit(decay)+";decay_age="+n(bar_index-decayStart)+";decay_time="+n(decayTime)
+        key += ";ema_dist_atr="+f((ef-es)/atr)+";slow_dist_atr="+f((close-es)/atr)+";vwap_dist_atr="+f((close-vwap)/atr)+";volume="+f(volume)
+        key += ";displacement="+f(disp)+";osc_composite="+f(osc)+";comp_rsi="+f(crsi)+";comp_cci="+f(cci)+";comp_roc="+f(rc)+";comp_bbpctb="+f(bb)
+        key += ";body_atr="+f(body)+";range_atr="+f(span/atr)+";close_loc="+f(span==0 ? 0.5 : (close-low)/span)+";wick_up_ratio="+f(div(high-math.max(close,open),span))+";wick_dn_ratio="+f(div(math.min(close,open)-low,span))
+        key += ";exhaustion_flag="+bit(exhausted)+";exhaustion_age="+n(bar_index-exhaustStart)+";bars_since_impulse="+n(impulseAge)
+        key += ";atr="+f(atr)+";atr_pct_price="+f(100*div(atr,close))+";atr_percentile_100="+f(atrRank)+";range_percentile_100="+f(rangeRank)+";realized_vol_20="+f(rv)
+        key += ";dist_from_day_open_atr="+f((close-dayO)/atr)+";day_range_atr_so_far="+f((dayH-dayL)/atr)+";bars_since_last_candidate="+n(bar_index-lastDecision)+";candidates_today_so_far="+n(today)+";trades_today_so_far="+n(trades)
+        key += ";planned_entry="+f(close)+";planned_stop="+f(close-direction*dist)+";stop_dist_usd="+f(dist)+";stop_floored="+bit(baseDist<floorUsd)+";stop_too_wide="+bit(dist>ceilUsd)
+        key += ";spread_assumed="+f(spread)+";commission_assumed="+f(fee)+";slippage_assumed="+f(slip)+";cost_usd_total="+f(cost)+";cost_R="+f(costR)+";htf_bias="+n(bias)+";htf_slope_norm="+f(hslope)+";limit_price_b="+f(ef)
+        if ml
+            // Same-side transport prevents auto-reversal. Use labels, never tester P&L.
+            strategy.entry(key,strategy.long,qty=1,comment=key,disable_alert=true)
+        else
+            strategy.entry(key,direction==1 ? strategy.long : strategy.short,qty=qty,comment=key)
+            int ticks = math.max(1,math.round(dist/syminfo.mintick))
+            strategy.exit("A"+n(seq),from_entry=key,loss=ticks,profit=math.max(1,math.round(rr*dist/syminfo.mintick)),comment="Bracket #"+n(seq))
+        submitted += 1
+        activeSamples.push(Sample.new(seq,key,bar_index,direction,dist,ef,flipPrice,atr,deadline,passed))
+    today += 1
+    lastDecision := bar_index
+    if passed
+        trades += 1
+        lastEntry := bar_index+1
+        locked := true
+    if fired or expired
+        pending := false
+
+if barstate.isconfirmed
+    string nextState = passed ? "ENTRY" : flip ? "CONFIRM" : locked ? "LOCKED" : pending ? "CONFIRM" : watch ? "WATCH" : "TREND"
+    if nextState!=state or flip
+        startState := bar_index
+        state := nextState
+    if preview and zones and (barstate.islast or barstate.islastconfirmedhistory) and (pending or passed) and inside and direction*(close-open)>0 and direction*disp>0 and (fail==0 or fail==3) and not blocked and trades-(passed ? 1 : 0)<cap and dist<=ceilUsd and not tiny
+        ghostZone := newZone(close,direction,dist,atr,true)
+        ghostZone.extendTo(bar_index+4)
+bool watching = state=="WATCH" and state[1]!="WATCH"
+bgcolor(shade ? color.new(state=="WATCH" ? #e9af4f : regime>0 ? green : regime<0 ? red : na,95) : na)
+plotshape(marksW and watching,"WATCH",shape.circle,location.abovebar,color.orange,size=size.tiny)
+plotshape(marksC and flip,"CONFIRM",shape.diamond,location.abovebar,blue,size=size.tiny)
+plotshape(longFill,"Entry Long",shape.triangleup,location.belowbar,green,size=size.tiny)
+plotshape(shortFill,"Entry Short",shape.triangledown,location.abovebar,red,size=size.tiny)
+plot(trailLine and not ml and busy ? trailing : na,"ATR trail",blue,style=plot.style_linebr)
+alertcondition(watching,"Watch","Watch")
+alertcondition(flip and regime==1,"Confirm Long","Confirm Long")
+alertcondition(flip and regime==-1,"Confirm Short","Confirm Short")
+alertcondition(longFill,"Entry Long","Entry Long")
+alertcondition(shortFill,"Entry Short","Entry Short")
+// Strategy alerts use alert() or order fills. alertcondition alone is indicator-only.
+if barstate.isrealtime and barstate.isconfirmed and not ml
+    if watchAlert and watching
+        alert("Watch",alert.freq_all)
+    if confirmAlert and flip
+        alert(regime>0 ? "Confirm Long" : "Confirm Short",alert.freq_all)
+
+var xs = array.from(x0,x1,x2,x3,x4)
+var ys = array.from(y0,y1,y2,y3,y4)
+prob(float value) =>
+    float out = y0
+    for i = 1 to 4
+        if value>xs.get(i-1)
+            float t = clip(div(value-xs.get(i-1),xs.get(i)-xs.get(i-1)),0,1)
+            out := ys.get(i-1)+(ys.get(i)-ys.get(i-1))*t
+    out
+var table board = table.new(pos,2,18,bgcolor=#121c29,frame_color=#314054,frame_width=1)
+row(int j,string name,string value,color ink=color.white) =>
+    table.cell(board,0,j,name,text_color=#a4b7ca,text_size=size.small,text_halign=text.align_left)
+    table.cell(board,1,j,value,text_color=ink,text_size=size.small,text_halign=text.align_right)
+pair(int j) => n(samples.get(j))+" / "+n(passes.get(j))
+if barstate.islastconfirmedhistory or (barstate.islast and barstate.isconfirmed)
+    bool calibrated = calib=="Empirical bins"
+    string caveat = calibrated ? " (calibrated)" : " (uncalibrated)"
+    float p = calib=="ML model" or not ready ? na : calibrated ? prob(score) : score
+    float ev = p/100*(rr+1)-1-costR
+    bool plan = pending or passed
+    row(0,"DTRR-v1.0  ·  "+state,(regime==1 ? "BULL" : regime==-1 ? "BEAR" : "FLAT")+"   "+str.tostring(pressure,"#.0")+"%",regime==1 ? highInk : lowInk)
+    row(1,"Score / 100   ·   R M D",n(math.round(score))+" = "+n(math.round(rs))+" + "+n(math.round(ms))+" + "+n(math.round(ds)))
+    row(2,"Win prob."+caveat,na(p) ? "Disabled" : str.tostring(p,"0.0")+"%",na(p) ? blue : p<40 ? lowInk : p<=55 ? midInk : highInk)
+    row(3,"EV"+caveat,na(p) ? "—" : str.tostring(ev,"0.00")+"R")
+    row(4,"Entry / SL / TP",plan ? px(close)+" / "+px(close-direction*dist)+" / "+px(close+direction*dist*rr) : "—")
+    row(5,"Stop / cost",plan ? "$"+str.tostring(dist,"0.00")+" / "+f(costR)+"R" : "—")
+    row(6,(sess==1 ? "London" : sess==2 ? "NY" : "Outside")+"  ·  Signals / cap",n(trades)+"/"+n(cap)+"   ·   "+n(today)+" candidates")
+    row(7,"Candidates / pass",n(total)+" / "+n(counts.get(0)),highInk)
+    row(8,"Train   ·   Val   ·   Test",pair(0)+"    "+pair(1)+"    "+pair(2))
+    row(9,"Score / regime / trigger",n(counts.get(1))+" / "+n(counts.get(2))+" / "+n(counts.get(3)))
+    row(10,"Session / cap / locked",n(counts.get(4))+" / "+n(counts.get(5))+" / "+n(counts.get(6)))
+    row(11,"Wide / expiry / qty",n(counts.get(7))+" / "+n(counts.get(8))+" / "+n(counts.get(9)))
+    int trimmed = nz(strategy.closedtrades.first_index,0)
+    int recorded = strategy.closedtrades-trimmed+strategy.opentrades
+    int delta = submitted-recorded-(candidate and selected and (ml or passed) ? 1 : 0)
+    row(12,"Closed / open / queued",n(strategy.closedtrades-trimmed)+" / "+n(strategy.opentrades)+" / "+bit(candidate and selected and (ml or passed)))
+    row(13,"Missing incl. trimmed",n(delta),delta==0 ? highInk : lowInk)
+    if ml
+        row(14,"OANDA:XAUUSD · 5m","ML Export · defaults")
+        row(15,"Deep Backtesting · $0 fee","List of Trades CSV / split")
+        row(16,"Synthetic P&L · use labels",n(exported)+" mature · "+n(activeSamples.size())+" pending",midInk)
+        row(17,"Other / pass · ID errors",pair(3)+"  ·  "+n(mismatches),mismatches==0 ? highInk : lowInk)
