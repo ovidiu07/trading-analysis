@@ -1,0 +1,182 @@
+//@version=6
+strategy("DT UT Crossing Baseline", overlay=true, max_boxes_count=100, max_lines_count=100, pyramiding=0, process_orders_on_close=false, calc_on_every_tick=false, calc_on_order_fills=true, fill_orders_on_standard_ohlc=true, initial_capital=10000, currency=currency.USD, margin_long=2, margin_short=2, commission_type=strategy.commission.cash_per_contract, commission_value=0.015, slippage=0)
+if not chart.is_standard
+    runtime.error("Use standard OHLC candles. Heikin Ashi is internal to UT only.")
+
+const string UT="UT Bot Levels"
+float key=input.float(3,"Key Value",minval=.01,step=.1,group=UT)
+int utAtrLen=input.int(14,"ATR Period",minval=1,group=UT)
+bool useHA=input.bool(true,"Signals from Heikin Ashi candles",group=UT)
+int bufferTicks=input.int(1,"Stop buffer (ticks beyond flipped UT)",minval=1,group="Setup")
+float rr=input.float(1.5,"Reward / Risk (R)",minval=0.1,step=0.1,group="Setup")
+float riskPct=input.float(1.0,"Risk % of starting capital",minval=0.01,maxval=100,step=0.1,group="Position sizing")
+float riskBudget=strategy.initial_capital*riskPct/100.0
+float pointCash=strategy.convert_to_account(syminfo.pointvalue)
+float step=syminfo.mincontract
+qtyFor(float entry,float stop,int side) =>
+    float unitRisk=math.round_to_mintick(side*(entry-stop))*pointCash
+    float qty=na
+    if not na(unitRisk) and unitRisk>0 and pointCash>0 and riskBudget>0 and step>0
+        float steps=math.floor(riskBudget/(unitRisk*step))
+        float rounded=steps*step
+        if rounded*unitRisk>riskBudget
+            rounded:=(steps-1)*step
+        if rounded>=step
+            qty:=rounded
+    qty
+bool showPlans=input.bool(true,"Show setup boxes",group="Display")
+int planBars=input.int(12,"Setup projection (bars)",minval=1,maxval=100,group="Display")
+int keepPlans=input.int(25,"Keep last setups",minval=1,maxval=40,group="Display")
+color rewardColor=input.color(color.new(#00897B,82),"Target area",group="Display")
+color riskColor=input.color(color.new(#E53935,86),"Stop area",group="Display")
+bool showTrail=input.bool(true,"Show UT line",group="Display")
+bool showMarks=input.bool(true,"Show setup markers",group="Display")
+color utUp=input.color(#00897B,"Bullish",group="Display")
+color utDn=input.color(#E53935,"Bearish",group="Display")
+
+// UT source, ATR recurrence, crosses, and held-level convention from the Planner.
+float ha=request.security(ticker.heikinashi(syminfo.tickerid),timeframe.period,close,lookahead=barmerge.lookahead_off)
+float src=useHA?ha:close
+float loss=key*ta.atr(utAtrLen)
+var float tr=na
+float prev=nz(tr[1],0)
+tr:=src>prev and src[1]>prev?math.max(prev,src-loss):src<prev and src[1]<prev?math.min(prev,src+loss):src>prev?src-loss:src+loss
+bool cu=ta.crossover(src,tr)
+bool cd=ta.crossunder(src,tr)
+int utSide=na(tr)?0:src>tr?1:src<tr?-1:0
+var float heldUt=na
+var int heldSide=0
+float priorUt=heldUt
+int priorSide=heldSide
+
+// Historical fill recalculations can expose the whole candle. Never arm on those executions.
+varip int seenOpen=0
+varip int seenClosed=0
+bool fillPass=strategy.opentrades!=seenOpen or strategy.closedtrades!=seenClosed
+seenOpen:=strategy.opentrades
+seenClosed:=strategy.closedtrades
+bool decision=barstate.isconfirmed and not fillPass
+
+// Arm on a regular candle close through the previously visible UT threshold.
+int utFlipWait=input.int(5,"Max bars from price cross to UT flip",minval=0,group="Setup",tooltip="0 = same candle only. 5 = cross candle or any of the next five closed candles.")
+var int pendingUtDir=0
+var int pendingUtBar=na
+bool longSignal=false
+bool shortSignal=false
+if decision
+    if pendingUtDir!=0 and bar_index-pendingUtBar>utFlipWait
+        pendingUtDir:=0
+        pendingUtBar:=na
+    bool priceCrossUp=priorSide==-1 and close[1]<=priorUt and close>priorUt
+    bool priceCrossDown=priorSide==1 and close[1]>=priorUt and close<priorUt
+    if pendingUtDir==0 and (priceCrossUp or priceCrossDown)
+        pendingUtDir:=priceCrossUp?1:-1
+        pendingUtBar:=bar_index
+    bool flipUp=priorSide==-1 and utSide==1 and cu
+    bool flipDown=priorSide==1 and utSide==-1 and cd
+    longSignal:=pendingUtDir==1 and flipUp and close>tr
+    shortSignal:=pendingUtDir==-1 and flipDown and close<tr
+    if flipUp or flipDown
+        pendingUtDir:=0
+        pendingUtBar:=na
+// Only gate new entries; the UT state machine and existing brackets keep running.
+const string ENTRY_SCHEDULE="Entry schedule"
+bool useEntryWindows=input.bool(true,"Limit entries to enabled windows",group=ENTRY_SCHEDULE)
+string utEntryZone=input.string("UTC+2","Schedule time zone",options=["UTC+2","Europe/Bucharest","UTC","America/New_York","Europe/London"],group=ENTRY_SCHEDULE)
+bool utW1On=input.bool(true,"Window 1",inline="utw1",group=ENTRY_SCHEDULE)
+string utW1=input.session("0000-1400","",inline="utw1",group=ENTRY_SCHEDULE)
+bool utW2On=input.bool(true,"Window 2",inline="utw2",group=ENTRY_SCHEDULE)
+string utW2=input.session("1700-0000","",inline="utw2",group=ENTRY_SCHEDULE)
+bool utW3On=input.bool(false,"Window 3",inline="utw3",group=ENTRY_SCHEDULE)
+string utW3=input.session("0900-1200","",inline="utw3",group=ENTRY_SCHEDULE)
+bool utW4On=input.bool(false,"Window 4",inline="utw4",group=ENTRY_SCHEDULE)
+string utW4=input.session("2000-2300","",inline="utw4",group=ENTRY_SCHEDULE)
+const string ENTRY_DAYS="Allowed entry days"
+bool utMon=input.bool(true,"Mon",inline="utd1",group=ENTRY_DAYS)
+bool utTue=input.bool(true,"Tue",inline="utd1",group=ENTRY_DAYS)
+bool utWed=input.bool(true,"Wed",inline="utd1",group=ENTRY_DAYS)
+bool utThu=input.bool(true,"Thu",inline="utd1",group=ENTRY_DAYS)
+bool utFri=input.bool(true,"Fri",inline="utd2",group=ENTRY_DAYS)
+bool utSat=input.bool(true,"Sat",inline="utd2",group=ENTRY_DAYS)
+bool utSun=input.bool(true,"Sun",inline="utd2",group=ENTRY_DAYS)
+utEntryInWindow(string s,int m) =>
+    int a=int(str.tonumber(str.substring(s,0,2)))*60+int(str.tonumber(str.substring(s,2,4)))
+    int b=int(str.tonumber(str.substring(s,5,7)))*60+int(str.tonumber(str.substring(s,7,9)))
+    a==b?true:a<b?(m>=a and m<b):(m>=a or m<b)
+// Calendar projection only: no prices or indicators sampled from the next candle.
+int utNextOpen=time(timeframe.period,bars_back=-1)
+int utEntryMin=hour(utNextOpen,utEntryZone)*60+minute(utNextOpen,utEntryZone)
+int utEntryDay=dayofweek(utNextOpen,utEntryZone)
+bool utAnyDay=utMon and utTue and utWed and utThu and utFri and utSat and utSun
+bool utDayOK=utAnyDay or (utEntryDay==dayofweek.monday and utMon) or (utEntryDay==dayofweek.tuesday and utTue) or (utEntryDay==dayofweek.wednesday and utWed) or (utEntryDay==dayofweek.thursday and utThu) or (utEntryDay==dayofweek.friday and utFri) or (utEntryDay==dayofweek.saturday and utSat) or (utEntryDay==dayofweek.sunday and utSun)
+bool utHoursOK=not useEntryWindows or (not na(utNextOpen) and ((utW1On and utEntryInWindow(utW1,utEntryMin)) or (utW2On and utEntryInWindow(utW2,utEntryMin)) or (utW3On and utEntryInWindow(utW3,utEntryMin)) or (utW4On and utEntryInWindow(utW4,utEntryMin))))
+int signal=not (utDayOK and utHoursOK)?0:longSignal?1:shortSignal?-1:0
+float buffer=bufferTicks*syminfo.mintick
+float signalStop=signal==0?na:math.round_to_mintick(tr-signal*buffer)
+if decision and utSide!=0 and not na(tr)
+    heldUt:=tr
+    heldSide:=utSide
+
+// Log all signals at the next open, independently of the one-position tester.
+int setup=bar_index>0?nz(signal[1]):0
+float setupEntry=setup==0?na:open
+float setupStop=setup==0?na:signalStop[1]
+bool invalidOpen=setup!=0 and setup*(setupEntry-setupStop)<=0
+riskTarget(float entry,float stop) => math.round_to_mintick(entry+rr*(entry-stop))
+float setupTarget=setup==0 or invalidOpen?na:riskTarget(setupEntry,setupStop)
+var array<box> rewards=array.new<box>()
+var array<box> risks=array.new<box>()
+var array<line> entries=array.new<line>()
+if decision and showPlans and not na(setupTarget)
+    int right=bar_index+planBars
+    rewards.push(box.new(bar_index,math.max(setupTarget,setupEntry),right,math.min(setupTarget,setupEntry),border_color=rewardColor,bgcolor=rewardColor))
+    risks.push(box.new(bar_index,math.max(setupStop,setupEntry),right,math.min(setupStop,setupEntry),border_color=riskColor,bgcolor=riskColor))
+    entries.push(line.new(bar_index,setupEntry,right,setupEntry,color=setup==1?utUp:utDn))
+    if rewards.size()>keepPlans
+        box.delete(rewards.shift())
+        box.delete(risks.shift())
+        line.delete(entries.shift())
+
+// The next open is unknown at order submission. Native market fills can gap past their stop.
+// Such events are flagged in the setup log, not erased from broker-emulator results.
+var float activeStop=na
+varip float fillRisk=na
+varip int riskBar=na
+float orderQty=signal==0?na:qtyFor(math.round_to_mintick(close),signalStop,signal)
+float modelQty=setup==0 or invalidOpen?na:qtyFor(math.round_to_mintick(setupEntry),setupStop,setup)
+// The fill pass reads only the known fill price, frozen stop, and configured RR.
+if fillPass and not na(activeStop)
+    float fillPrice=strategy.position_avg_price
+    if strategy.position_size!=0
+        float dist=math.sign(strategy.position_size)*(fillPrice-activeStop)
+        fillRisk:=dist>0?math.abs(strategy.position_size)*dist*pointCash:na
+        riskBar:=bar_index
+    if strategy.position_size>0 and fillPrice>activeStop
+        strategy.exit("Long exit","UT Long",comment_profit="Long TP",comment_loss="Long SL",stop=activeStop,limit=riskTarget(fillPrice,activeStop),disable_alert=true)
+    else if strategy.position_size<0 and fillPrice<activeStop
+        strategy.exit("Short exit","UT Short",comment_profit="Short TP",comment_loss="Short SL",stop=activeStop,limit=riskTarget(fillPrice,activeStop),disable_alert=true)
+if decision and strategy.position_size==0
+    activeStop:=na
+    if longSignal and not na(orderQty)
+        activeStop:=signalStop
+        strategy.entry("UT Long",strategy.long,qty=orderQty,disable_alert=true)
+        strategy.exit("Long exit","UT Long",comment_profit="Long TP",comment_loss="Long SL",stop=signalStop,disable_alert=true)
+    else if shortSignal and not na(orderQty)
+        activeStop:=signalStop
+        strategy.entry("UT Short",strategy.short,qty=orderQty,disable_alert=true)
+        strategy.exit("Short exit","UT Short",comment_profit="Short TP",comment_loss="Short SL",stop=signalStop,disable_alert=true)
+
+plot(showTrail?heldUt:na,"UT line",color=heldSide==1?utUp:utDn,style=plot.style_stepline)
+plot(activeStop,"Frozen strategy stop",color=color.orange,style=plot.style_linebr)
+plotshape(showMarks and longSignal,title="Bullish UT flip at close",style=shape.triangleup,location=location.belowbar,color=utUp,size=size.tiny)
+plotshape(showMarks and shortSignal,title="Bearish UT flip at close",style=shape.triangledown,location=location.abovebar,color=utDn,size=size.tiny)
+plotshape(showMarks and setup!=0 and not invalidOpen?setupEntry:na,title="Logged next-open setup",style=shape.circle,location=location.absolute,color=setup==1?utUp:utDn,size=size.tiny)
+plotshape(showMarks and invalidOpen?setupEntry:na,title="Open at or beyond stop",style=shape.xcross,location=location.absolute,color=color.orange,size=size.tiny)
+plot(setup,"Setup direction (+1/-1)",display=display.data_window)
+plot(setupEntry,"Setup next open",display=display.data_window)
+plot(setupStop,"Setup stop",display=display.data_window)
+plot(setupTarget,"Setup target",display=display.data_window)
+plot(invalidOpen?1:0,"Setup invalid open",display=display.data_window)
+plot(riskBudget,"Fixed planned risk (account currency)",display=display.data_window)
+plot(modelQty,"Model quantity at actual next open",display=display.data_window)
+plot(bar_index==riskBar?fillRisk:na,"Gross risk at native fill",display=display.data_window)

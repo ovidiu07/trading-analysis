@@ -1,0 +1,65 @@
+{
+  "schema_version": 1,
+  "behavior": {
+    "strategy": "DT UT Crossing Baseline",
+    "source": {
+      "tradingview_revision": 7,
+      "pine_language_version": 6,
+      "sha256": "b61f511fb9aac6d4e6fa36f06191f4dd5ce280f84f58f07ec388f22829c78c74"
+    },
+    "chart": {"symbol": "OANDA:XAUUSD", "interval_minutes": 5, "bars": "standard candles"},
+    "inputs": {
+      "ut_key": 3,
+      "atr_period": 14,
+      "internal_heikin_ashi_signal_source": true,
+      "flip_delay_bars_inclusive": [0, 5],
+      "stop_buffer_ticks": 1,
+      "reward_risk": 1.5,
+      "risk_pct_of_starting_capital": 1,
+      "schedule": {
+        "time_filter_enabled": true,
+        "timezone": "Europe/Bucharest",
+        "window_boundaries": "inclusive start, exclusive end",
+        "windows": {
+          "W1": {"enabled": true, "start": "04:00", "end": "07:15"},
+          "W2": {"enabled": true, "start": "16:30", "end": "23:00"},
+          "W3": {"enabled": true, "start": "11:00", "end": "13:15"},
+          "W4": {"enabled": false, "start": "20:00", "end": "23:00"}
+        },
+        "weekdays": {"Mon": true, "Tue": false, "Wed": true, "Thu": true, "Fri": false, "Sat": true, "Sun": true}
+      }
+    },
+    "execution": {
+      "currency": "USD",
+      "initial_capital_usd": 10000,
+      "default_order_size_pct_of_equity": 100,
+      "explicit_order_quantity": true,
+      "pyramiding": 0,
+      "long_leverage": 100,
+      "short_leverage": 100,
+      "commission_usd_per_contract_per_side": 0.015,
+      "slippage_ticks": 0,
+      "modeled_spread": null,
+      "bar_detalization": "High (~40 ticks per bar)",
+      "script_execution": ["On bar close", "On order fill"],
+      "limit_order_execution": "Requested price",
+      "order_execution_delay": "One tick"
+    }
+  },
+  "appearance": {
+    "show_setup_boxes": true,
+    "setup_projection_bars": 12,
+    "keep_last_setups": 25,
+    "target_area": {"color": "#00897B", "opacity_pct": 18},
+    "stop_area": {"color": "#E53935", "opacity_pct": 14},
+    "show_ut_line": true,
+    "show_setup_markers": true,
+    "bullish_color": "#00897B",
+    "bearish_color": "#E53935"
+  },
+  "evidence": {
+    "source_file": "DT-UT-Crossing-Baseline-v7.pine",
+    "source_verification": "Frozen Pine revision 7. Source defaults differ from the preset chart settings.",
+    "spread_verification": "No separate spread model was verified."
+  }
+}

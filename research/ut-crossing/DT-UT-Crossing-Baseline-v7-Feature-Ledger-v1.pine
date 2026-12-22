@@ -1,0 +1,634 @@
+//@version=6
+strategy("DT UT Crossing Baseline v7 · Feature Ledger v1", overlay=true, max_boxes_count=100, max_lines_count=100, max_labels_count=200, pyramiding=0, process_orders_on_close=false, calc_on_every_tick=false, calc_on_order_fills=true, fill_orders_on_standard_ohlc=true, initial_capital=10000, currency=currency.USD, margin_long=1, margin_short=1, default_qty_type=strategy.percent_of_equity, default_qty_value=100, use_bar_magnifier=true, backtest_fill_limits_assumption=0, commission_type=strategy.commission.cash_per_contract, commission_value=0.015, slippage=0)
+if not chart.is_standard
+    runtime.error("Use standard OHLC candles. Heikin Ashi is internal to UT only.")
+
+const string UT="UT Bot Levels"
+float key=input.float(3,"Key Value",minval=.01,step=.1,group=UT)
+int utAtrLen=input.int(14,"ATR Period",minval=1,group=UT)
+bool useHA=input.bool(true,"Signals from Heikin Ashi candles",group=UT)
+int bufferTicks=input.int(1,"Stop buffer (ticks beyond flipped UT)",minval=1,group="Setup")
+float rr=input.float(1.5,"Reward / Risk (R)",minval=0.1,step=0.1,group="Setup")
+float riskPct=input.float(1.0,"Risk % of starting capital",minval=0.01,maxval=100,step=0.1,group="Position sizing")
+float riskBudget=strategy.initial_capital*riskPct/100.0
+float pointCash=strategy.convert_to_account(syminfo.pointvalue)
+float step=syminfo.mincontract
+qtyFor(float entry,float stop,int side) =>
+    float unitRisk=math.round_to_mintick(side*(entry-stop))*pointCash
+    float qty=na
+    if not na(unitRisk) and unitRisk>0 and pointCash>0 and riskBudget>0 and step>0
+        float steps=math.floor(riskBudget/(unitRisk*step))
+        float rounded=steps*step
+        if rounded*unitRisk>riskBudget
+            rounded:=(steps-1)*step
+        if rounded>=step
+            qty:=rounded
+    qty
+bool showPlans=input.bool(true,"Show setup boxes",group="Display")
+int planBars=input.int(12,"Setup projection (bars)",minval=1,maxval=100,group="Display")
+int keepPlans=input.int(25,"Keep last setups",minval=1,maxval=40,group="Display")
+color rewardColor=input.color(color.new(#00897B,82),"Target area",group="Display")
+color riskColor=input.color(color.new(#E53935,86),"Stop area",group="Display")
+bool showTrail=input.bool(true,"Show UT line",group="Display")
+bool showMarks=input.bool(true,"Show setup markers",group="Display")
+color utUp=input.color(#00897B,"Bullish",group="Display")
+color utDn=input.color(#E53935,"Bearish",group="Display")
+
+// UT source, ATR recurrence, crosses, and held-level convention from the Planner.
+float ha=request.security(ticker.heikinashi(syminfo.tickerid),timeframe.period,close,lookahead=barmerge.lookahead_off)
+float src=useHA?ha:close
+float loss=key*ta.atr(utAtrLen)
+var float tr=na
+float prev=nz(tr[1],0)
+tr:=src>prev and src[1]>prev?math.max(prev,src-loss):src<prev and src[1]<prev?math.min(prev,src+loss):src>prev?src-loss:src+loss
+bool cu=ta.crossover(src,tr)
+bool cd=ta.crossunder(src,tr)
+int utSide=na(tr)?0:src>tr?1:src<tr?-1:0
+var float heldUt=na
+var int heldSide=0
+float priorUt=heldUt
+int priorSide=heldSide
+
+// Historical fill recalculations can expose the whole candle. Never arm on those executions.
+varip int seenOpen=0
+varip int seenClosed=0
+bool fillPass=strategy.opentrades!=seenOpen or strategy.closedtrades!=seenClosed
+seenOpen:=strategy.opentrades
+seenClosed:=strategy.closedtrades
+bool decision=barstate.isconfirmed and not fillPass
+
+// Arm on a regular candle close through the previously visible UT threshold.
+int utFlipWait=input.int(5,"Max bars from price cross to UT flip",minval=0,group="Setup",tooltip="0 = same candle only. 5 = cross candle or any of the next five closed candles.")
+var int pendingUtDir=0
+var int pendingUtBar=na
+bool longSignal=false
+bool shortSignal=false
+// BEGIN UT4 state and confirmed feature inputs
+const string UT4_GROUP = "Feature ledger v1 · research"
+bool u4Enable = input.bool(false, "Capture feature events", group=UT4_GROUP)
+int u4Start = input.time(timestamp("01 Dec 2026 00:00 +0000"), "UTC window start", group=UT4_GROUP)
+int u4End = input.time(timestamp("01 Jan 2027 00:00 +0000"), "UTC window end (exclusive)", group=UT4_GROUP)
+bool u4PanelOn = input.bool(true, "Show last confirmed setup", group=UT4_GROUP)
+string u4Preset = rr == 1.5 ? "dt-ut-crossing:2054e7fd35df70287086e49181fa1fedd43909568ea8736ee943659b01f62105" : rr == 2 ? "dt-ut-crossing:e1990e07525b5578d89e04c93af15f691156d12c6b62a1527e84d2ca2cb16bc9" : ""
+string u4Symbol = ticker.standard(syminfo.tickerid)
+int u4Seconds = timeframe.in_seconds()
+u4N(float n) => na(n) ? "null" : str.tostring(n, "#.##########")
+u4Time(int ts) => na(ts) ? "null" : str.tostring(ts)
+u4Key(int side, int crossMs, int setupMs) =>
+    "u4:" + u4Symbol + ":" + str.tostring(u4Seconds) + ":" + str.tostring(side) + ":" + str.tostring(crossMs) + ":" + str.tostring(setupMs)
+[u4HaO, u4HaH, u4HaL, u4HaC] = request.security(ticker.heikinashi(syminfo.tickerid), timeframe.period, [open, high, low, close], gaps=barmerge.gaps_on, lookahead=barmerge.lookahead_off)
+[u4M30Time, u4M30Open, u4M30Close, u4M30EMA, u4M30Past] = request.security(u4Symbol, "30", [time_close[1], open[1], close[1], ta.ema(close, 50)[1], ta.ema(close, 50)[4]], lookahead=barmerge.lookahead_on)
+[u4DayHigh, u4DayLow] = request.security(u4Symbol, "D", [high[1], low[1]], lookahead=barmerge.lookahead_on)
+float u4Atr = ta.atr(utAtrLen)
+float u4Atr50 = ta.sma(u4Atr, 50)
+float u4Range12 = ta.highest(high, 12) - ta.lowest(low, 12)
+float u4Range24 = ta.highest(high, 24) - ta.lowest(low, 24)
+float u4Volume20 = ta.sma(volume[1], 20)
+int u4Bulls = ta.barssince(close <= open)
+int u4Bears = ta.barssince(close >= open)
+u4Bar() =>
+    "[" + u4Time(time) + "," + u4Time(time_close) + "," + u4N(open) + "," + u4N(high) + "," + u4N(low) + "," + u4N(close) + "," + u4N(volume) + "," +
+      u4N(u4HaO) + "," + u4N(u4HaH) + "," + u4N(u4HaL) + "," + u4N(u4HaC) + "," + u4N(src) + "," + u4N(u4Atr) + "," + u4N(u4Atr50) + "," + u4N(u4Atr[3]) + "," +
+      u4N(bar_index >= 11 ? u4Range12 : na) + "," + u4N(bar_index >= 23 ? u4Range24 : na) + "," + u4N(u4Volume20) + "," +
+      u4Time(u4Bulls[1]) + "," + u4Time(u4Bears[1]) + "," + u4N(close[3]) + "," + u4N(close[6]) + "," + u4N(close[12]) + "]"
+var string u4CrossBar = ""
+var int u4CrossTime = na
+var float u4OldUT = na
+var float u4CrossUT = na
+var int u4OldSide = 0
+var int u4OldTrend = 0
+var int u4Trend = 0
+var int u4TrendDir = 0
+bool u4Armed = false
+int u4DropTime = na
+int u4DropSide = 0
+string u4DropReason = ""
+int u4Delay = na
+var array<int> u4Flips = array.new<int>()
+u4FlipCount(int bars) =>
+    int result = 0
+    for index in u4Flips
+        result += index >= bar_index - bars + 1 ? 1 : 0
+    bar_index >= bars - 1 ? result : na
+// END UT4
+if decision
+    if pendingUtDir!=0 and bar_index-pendingUtBar>utFlipWait
+        // BEGIN UT4 expiry
+        if u4Enable and not na(u4CrossTime)
+            u4DropTime := u4CrossTime
+            u4DropSide := pendingUtDir
+            u4DropReason := "expired"
+        // END UT4
+        pendingUtDir:=0
+        pendingUtBar:=na
+    bool priceCrossUp=priorSide==-1 and close[1]<=priorUt and close>priorUt
+    bool priceCrossDown=priorSide==1 and close[1]>=priorUt and close<priorUt
+    if pendingUtDir==0 and (priceCrossUp or priceCrossDown)
+        pendingUtDir:=priceCrossUp?1:-1
+        pendingUtBar:=bar_index
+        // BEGIN UT4 crossing capture
+        if u4Enable
+            u4Armed := true
+            u4CrossBar := u4Bar()
+            u4CrossTime := time_close
+            u4OldUT := priorUt
+            u4CrossUT := tr
+            u4OldSide := priorSide
+            u4OldTrend := u4Trend
+        // END UT4
+    bool flipUp=priorSide==-1 and utSide==1 and cu
+    bool flipDown=priorSide==1 and utSide==-1 and cd
+    longSignal:=pendingUtDir==1 and flipUp and close>tr
+    shortSignal:=pendingUtDir==-1 and flipDown and close<tr
+    // BEGIN UT4 confirmation capture
+    if u4Enable
+        if utSide != 0
+            u4Trend := u4TrendDir == utSide ? u4Trend + 1 : 1
+            u4TrendDir := utSide
+        if flipUp or flipDown
+            u4Flips.push(bar_index)
+            if u4Flips.size() > 48
+                u4Flips.shift()
+            if longSignal or shortSignal
+                u4Delay := bar_index - pendingUtBar
+            else if pendingUtDir != 0 and not na(u4CrossTime)
+                u4DropTime := u4CrossTime
+                u4DropSide := pendingUtDir
+                u4DropReason := "invalid_flip"
+    // END UT4
+    if flipUp or flipDown
+        pendingUtDir:=0
+        pendingUtBar:=na
+// Only gate new entries; the UT state machine and existing brackets keep running.
+const string ENTRY_SCHEDULE="Entry schedule"
+bool useEntryWindows=input.bool(true,"Limit entries to enabled windows",group=ENTRY_SCHEDULE)
+string utEntryZone=input.string("Europe/Bucharest","Schedule time zone",options=["UTC+2","Europe/Bucharest","UTC","America/New_York","Europe/London"],group=ENTRY_SCHEDULE)
+bool utW1On=input.bool(true,"Window 1",inline="utw1",group=ENTRY_SCHEDULE)
+string utW1=input.session("0400-0715","",inline="utw1",group=ENTRY_SCHEDULE)
+bool utW2On=input.bool(true,"Window 2",inline="utw2",group=ENTRY_SCHEDULE)
+string utW2=input.session("1630-2300","",inline="utw2",group=ENTRY_SCHEDULE)
+bool utW3On=input.bool(true,"Window 3",inline="utw3",group=ENTRY_SCHEDULE)
+string utW3=input.session("1100-1315","",inline="utw3",group=ENTRY_SCHEDULE)
+bool utW4On=input.bool(false,"Window 4",inline="utw4",group=ENTRY_SCHEDULE)
+string utW4=input.session("2000-2300","",inline="utw4",group=ENTRY_SCHEDULE)
+const string ENTRY_DAYS="Allowed entry days"
+bool utMon=input.bool(true,"Mon",inline="utd1",group=ENTRY_DAYS)
+bool utTue=input.bool(false,"Tue",inline="utd1",group=ENTRY_DAYS)
+bool utWed=input.bool(true,"Wed",inline="utd1",group=ENTRY_DAYS)
+bool utThu=input.bool(true,"Thu",inline="utd1",group=ENTRY_DAYS)
+bool utFri=input.bool(false,"Fri",inline="utd2",group=ENTRY_DAYS)
+bool utSat=input.bool(true,"Sat",inline="utd2",group=ENTRY_DAYS)
+bool utSun=input.bool(true,"Sun",inline="utd2",group=ENTRY_DAYS)
+utEntryInWindow(string s,int m) =>
+    int a=int(str.tonumber(str.substring(s,0,2)))*60+int(str.tonumber(str.substring(s,2,4)))
+    int b=int(str.tonumber(str.substring(s,5,7)))*60+int(str.tonumber(str.substring(s,7,9)))
+    a==b?true:a<b?(m>=a and m<b):(m>=a or m<b)
+// Calendar projection only: no prices or indicators sampled from the next candle.
+int utNextOpen=time(timeframe.period,bars_back=-1)
+int utEntryMin=hour(utNextOpen,utEntryZone)*60+minute(utNextOpen,utEntryZone)
+int utEntryDay=dayofweek(utNextOpen,utEntryZone)
+bool utAnyDay=utMon and utTue and utWed and utThu and utFri and utSat and utSun
+bool utDayOK=utAnyDay or (utEntryDay==dayofweek.monday and utMon) or (utEntryDay==dayofweek.tuesday and utTue) or (utEntryDay==dayofweek.wednesday and utWed) or (utEntryDay==dayofweek.thursday and utThu) or (utEntryDay==dayofweek.friday and utFri) or (utEntryDay==dayofweek.saturday and utSat) or (utEntryDay==dayofweek.sunday and utSun)
+bool utHoursOK=not useEntryWindows or (not na(utNextOpen) and ((utW1On and utEntryInWindow(utW1,utEntryMin)) or (utW2On and utEntryInWindow(utW2,utEntryMin)) or (utW3On and utEntryInWindow(utW3,utEntryMin)) or (utW4On and utEntryInWindow(utW4,utEntryMin))))
+int signal=not (utDayOK and utHoursOK)?0:longSignal?1:shortSignal?-1:0
+float buffer=bufferTicks*syminfo.mintick
+float signalStop=signal==0?na:math.round_to_mintick(tr-signal*buffer)
+if decision and utSide!=0 and not na(tr)
+    heldUt:=tr
+    heldSide:=utSide
+
+// Log all signals at the next open, independently of the one-position tester.
+int setup=bar_index>0?nz(signal[1]):0
+float setupEntry=setup==0?na:open
+float setupStop=setup==0?na:signalStop[1]
+bool invalidOpen=setup!=0 and setup*(setupEntry-setupStop)<=0
+riskTarget(float entry,float stop) => math.round_to_mintick(entry+rr*(entry-stop))
+float setupTarget=setup==0 or invalidOpen?na:riskTarget(setupEntry,setupStop)
+var array<box> rewards=array.new<box>()
+var array<box> risks=array.new<box>()
+var array<line> entries=array.new<line>()
+if decision and showPlans and not na(setupTarget)
+    int right=bar_index+planBars
+    rewards.push(box.new(bar_index,math.max(setupTarget,setupEntry),right,math.min(setupTarget,setupEntry),border_color=rewardColor,bgcolor=rewardColor))
+    risks.push(box.new(bar_index,math.max(setupStop,setupEntry),right,math.min(setupStop,setupEntry),border_color=riskColor,bgcolor=riskColor))
+    entries.push(line.new(bar_index,setupEntry,right,setupEntry,color=setup==1?utUp:utDn))
+    if rewards.size()>keepPlans
+        box.delete(rewards.shift())
+        box.delete(risks.shift())
+        line.delete(entries.shift())
+
+// The next open is unknown at order submission. Native market fills can gap past their stop.
+// Such events are flagged in the setup log, not erased from broker-emulator results.
+var float activeStop=na
+varip float fillRisk=na
+varip int riskBar=na
+float orderQty=signal==0?na:qtyFor(math.round_to_mintick(close),signalStop,signal)
+float modelQty=setup==0 or invalidOpen?na:qtyFor(math.round_to_mintick(setupEntry),setupStop,setup)
+// BEGIN UT4 decision and execution observation
+bool u4Matched = u4Enable and u4Symbol == "OANDA:XAUUSD" and u4Seconds == 300 and chart.is_standard and u4Preset != "" and
+  key == 3 and utAtrLen == 14 and useHA and bufferTicks == 1 and utFlipWait == 5 and riskPct == 1 and strategy.initial_capital == 10000 and
+  useEntryWindows and utEntryZone == "Europe/Bucharest" and utW1On and utW1 == "0400-0715" and utW2On and utW2 == "1630-2300" and
+  utW3On and utW3 == "1100-1315" and not utW4On and utW4 == "2000-2300" and utMon and not utTue and utWed and utThu and not utFri and utSat and utSun
+varip array<int> u4Count = array.new<int>(1, 0)
+varip array<string> u4Emitted = array.new<string>()
+varip int u4LogBar = na
+if na(u4LogBar) or u4LogBar != bar_index
+    u4Emitted.clear()
+    u4LogBar := bar_index
+u4Envelope(string kind, string uid, int at, int side) =>
+    '{"v":1,"profile":"dt-ut-v7-features-v1","source":"tradingview","kind":"' + kind + '","preset":"' + u4Preset +
+      '","symbol":"' + u4Symbol + '","seconds":' + str.tostring(u4Seconds) + ',"id":"' + uid + '","at":' + u4Time(at) + ',"side":' + str.tostring(side)
+u4Log(string kind, string uid, int at, int side, string tail) =>
+    if u4Matched and at >= u4Start and at < u4End and not u4Emitted.includes(kind + uid)
+        u4Emitted.push(kind + uid)
+        u4Count.set(0, u4Count.get(0) + 1)
+        log.info("UT4|" + u4Envelope(kind, uid, at, side) + tail + "}")
+u4Window(int stamp) =>
+    int minuteOfDay = hour(stamp, utEntryZone)*60 + minute(stamp, utEntryZone)
+    utW1On and utEntryInWindow(utW1, minuteOfDay) ? 1 : utW2On and utEntryInWindow(utW2, minuteOfDay) ? 2 : utW3On and utEntryInWindow(utW3, minuteOfDay) ? 3 : 0
+var float u4SessionHigh = na
+var float u4SessionLow = na
+var int u4PreviousWindow = 0
+var int u4PreviousDay = na
+var int u4VwapDay = na
+var float u4Pv = 0.
+var float u4V = 0.
+if u4Enable and decision
+    int dayKey = year(time, utEntryZone)*10000 + month(time, utEntryZone)*100 + dayofmonth(time, utEntryZone)
+    int window = u4Window(time)
+    if window == 0
+        u4SessionHigh := na
+        u4SessionLow := na
+    else if dayKey != u4PreviousDay or window != u4PreviousWindow or na(u4SessionHigh)
+        u4SessionHigh := high
+        u4SessionLow := low
+    else
+        u4SessionHigh := math.max(u4SessionHigh, high)
+        u4SessionLow := math.min(u4SessionLow, low)
+    u4PreviousWindow := window
+    u4PreviousDay := dayKey
+    int utcDay = int(math.floor(time / 86400000))
+    if na(u4VwapDay) or utcDay != u4VwapDay
+        u4Pv := 0.
+        u4V := 0.
+        u4VwapDay := utcDay
+    if not na(volume) and syminfo.volumetype != "n/a"
+        u4Pv += hlc3 * volume
+        u4V += volume
+
+if u4Matched and u4Armed
+    u4Log("cross", u4Key(u4OldSide == -1 ? 1 : -1, u4CrossTime, 0), time_close, u4OldSide == -1 ? 1 : -1,
+      ',"cross_ms":' + u4Time(u4CrossTime) + ',"bar":' + u4CrossBar)
+if u4Matched and not na(u4DropTime)
+    u4Log("drop", u4Key(u4DropSide, u4DropTime, 0), time_close, u4DropSide, ',"cross_ms":' + u4Time(u4DropTime) + ',"reason":"' + u4DropReason + '"')
+
+varip string u4Queued = ""
+varip int u4QueuedBar = na
+varip int u4QueuedSide = 0
+varip string u4Open = ""
+varip int u4OpenTrade = -1
+varip int u4ClosedCursor = 0
+varip float u4LastNet = 0.
+int u4FirstClosed = nz(strategy.closedtrades.first_index, 0)
+if u4ClosedCursor < u4FirstClosed
+    u4ClosedCursor := u4FirstClosed
+if u4ClosedCursor < strategy.closedtrades
+    int count = strategy.closedtrades - u4ClosedCursor
+    for n = u4ClosedCursor to strategy.closedtrades - 1
+        int side = strategy.closedtrades.size(n) > 0 ? 1 : -1
+        int exitMs = strategy.closedtrades.exit_time(n)
+        if u4Open != "" and n == u4OpenTrade
+            string reason = strategy.closedtrades.exit_comment(n)
+            bool bracket = reason == "Long TP" or reason == "Short TP" or reason == "Long SL" or reason == "Short SL"
+            float net = count == 1 ? strategy.netprofit - u4LastNet : na
+            float fees = strategy.closedtrades.commission(n)
+            u4Log("close", u4Open, exitMs, side, ',"trade":' + str.tostring(n) + ',"price":' + u4N(strategy.closedtrades.exit_price(n)) +
+              ',"qty":' + u4N(math.abs(strategy.closedtrades.size(n))) + ',"reason":"' + (bracket ? reason : "Other native exit") +
+              '","gross":' + u4N(net+fees) + ',"net":' + u4N(net) + ',"commission":' + u4N(fees) +
+              ',"mfe":' + u4N(strategy.closedtrades.max_runup(n)) + ',"mae":' + u4N(strategy.closedtrades.max_drawdown(n)))
+            u4Open := ""
+        else
+            u4Log("orphan", u4Key(side, exitMs, n), exitMs, side, ',"trade":' + str.tostring(n))
+    u4ClosedCursor := strategy.closedtrades
+    u4LastNet := strategy.netprofit
+if u4Matched and strategy.opentrades == 1 and strategy.closedtrades != u4OpenTrade
+    u4OpenTrade := strategy.closedtrades
+    int side = strategy.opentrades.size(0) > 0 ? 1 : -1
+    int fillBar = strategy.opentrades.entry_bar_index(0)
+    if u4Queued != "" and side == u4QueuedSide and fillBar >= u4QueuedBar and fillBar <= u4QueuedBar+1
+        u4Open := u4Queued
+        float px = strategy.opentrades.entry_price(0)
+        float qty = math.abs(strategy.opentrades.size(0))
+        float dist = side*(px-activeStop)
+        bool bracket = fillPass and not na(dist) and dist > 0
+        u4Log("fill", u4Open, strategy.opentrades.entry_time(0), side,
+          ',"trade":' + str.tostring(u4OpenTrade) + ',"price":' + u4N(px) + ',"qty":' + u4N(qty) + ',"stop":' + u4N(activeStop) +
+          ',"target":' + u4N(bracket ? riskTarget(px, activeStop) : na) + ',"risk_usd":' + u4N(bracket ? dist*qty*pointCash : na))
+    u4Queued := ""
+bool u4Confirmed = u4Matched and decision and (longSignal or shortSignal) and not na(u4Delay) and not na(u4CrossTime) and u4CrossBar != ""
+varip string u4Latest = ""
+varip string u4LatestStatus = ""
+varip int u4LatestBar = -1
+varip int u4LatestSide = 0
+varip float u4LatestStop = na
+varip float u4LatestTarget = na
+if u4Confirmed
+    int side = longSignal ? 1 : -1
+    float plannedEntry = math.round_to_mintick(close)
+    float plannedStop = math.round_to_mintick(tr-side*buffer)
+    float plannedTarget = side*(plannedEntry-plannedStop) > 0 ? riskTarget(plannedEntry, plannedStop) : na
+    string why = signal == 0 ? "schedule" : strategy.position_size != 0 ? "busy" : na(orderQty) ? "invalid_risk" : "submitted"
+    string uid = u4Key(side, u4CrossTime, time_close)
+    string ema = na(u4M30Time) ? "null" : "[" + u4Time(u4M30Time) + "," + u4N(u4M30Open) + "," + u4N(u4M30Close) + "," + u4N(u4M30EMA) + "," + u4N(u4M30Past) + "]"
+    bool sameEpisode = not na(utNextOpen) and u4PreviousWindow > 0 and u4PreviousWindow == u4Window(utNextOpen)
+    string levels = "[" + u4N(u4DayHigh) + "," + u4N(u4DayLow) + "," + u4N(sameEpisode ? u4SessionHigh : na) + "," + u4N(sameEpisode ? u4SessionLow : na) + "," + u4N(u4V > 0 ? u4Pv/u4V : na) + "]"
+    u4Log("setup", uid, time_close, side, ',"status":"' + why + '","delay":' + str.tostring(u4Delay) + ',"volume_type":"' + syminfo.volumetype +
+      '","cross":' + u4CrossBar + ',"decision":' + u4Bar() + ',"ema":' + ema + ',"levels":' + levels + ',"projected_ms":' + u4Time(utNextOpen) +
+      ',"ut":[' + u4N(u4OldUT) + "," + u4N(u4CrossUT) + "," + u4N(tr) + "," + str.tostring(u4OldSide) + "," + str.tostring(u4OldTrend) +
+      "," + u4Time(u4FlipCount(12)) + "," + u4Time(u4FlipCount(24)) + "," + u4Time(u4FlipCount(48)) +
+      '],"plan":[' + u4N(plannedEntry) + "," + u4N(plannedStop) + "," + u4N(plannedTarget) + "," + u4N(orderQty) + "," + u4N(rr) +
+      "," + u4N(pointCash) + "," + u4N(syminfo.mintick) + "," + u4N(riskBudget) + "," + u4N(strategy.initial_capital) + "]")
+    u4Latest := uid
+    u4LatestStatus := why
+    u4LatestBar := bar_index
+    u4LatestSide := side
+    u4LatestStop := plannedStop
+    u4LatestTarget := plannedTarget
+    if why == "submitted"
+        u4Queued := uid
+        u4QueuedBar := bar_index
+        u4QueuedSide := side
+var int u4LoadedLeft = time
+varip bool u4CoveragePrinted = false
+if u4Matched and decision and time >= u4End and u4Start < u4End and not u4CoveragePrinted
+    log.info('UT4|{"kind":"coverage","count":' + str.tostring(u4Count.get(0)) + ',"start":' + u4Time(u4Start) +
+      ',"end":' + u4Time(u4End) + ',"chart_left":' + u4Time(u4LoadedLeft) + ',"sealed_at":' + u4Time(time_close) + "}")
+    u4CoveragePrinted := true
+// END UT4
+// The fill pass reads only the known fill price, frozen stop, and configured RR.
+if fillPass and not na(activeStop)
+    float fillPrice=strategy.position_avg_price
+    if strategy.position_size!=0
+        float dist=math.sign(strategy.position_size)*(fillPrice-activeStop)
+        fillRisk:=dist>0?math.abs(strategy.position_size)*dist*pointCash:na
+        riskBar:=bar_index
+    if strategy.position_size>0 and fillPrice>activeStop
+        strategy.exit("Long exit","UT Long",comment_profit="Long TP",comment_loss="Long SL",stop=activeStop,limit=riskTarget(fillPrice,activeStop),disable_alert=true)
+    else if strategy.position_size<0 and fillPrice<activeStop
+        strategy.exit("Short exit","UT Short",comment_profit="Short TP",comment_loss="Short SL",stop=activeStop,limit=riskTarget(fillPrice,activeStop),disable_alert=true)
+if decision and strategy.position_size==0
+    activeStop:=na
+    if longSignal and not na(orderQty)
+        activeStop:=signalStop
+        strategy.entry("UT Long",strategy.long,qty=orderQty,disable_alert=true)
+        strategy.exit("Long exit","UT Long",comment_profit="Long TP",comment_loss="Long SL",stop=signalStop,disable_alert=true)
+    else if shortSignal and not na(orderQty)
+        activeStop:=signalStop
+        strategy.entry("UT Short",strategy.short,qty=orderQty,disable_alert=true)
+        strategy.exit("Short exit","UT Short",comment_profit="Short TP",comment_loss="Short SL",stop=signalStop,disable_alert=true)
+
+plot(showTrail?heldUt:na,"UT line",color=heldSide==1?utUp:utDn,style=plot.style_stepline)
+plot(activeStop,"Frozen strategy stop",color=color.orange,style=plot.style_linebr)
+plotshape(showMarks and longSignal,title="Bullish UT flip at close",style=shape.triangleup,location=location.belowbar,color=utUp,size=size.tiny)
+plotshape(showMarks and shortSignal,title="Bearish UT flip at close",style=shape.triangledown,location=location.abovebar,color=utDn,size=size.tiny)
+plotshape(showMarks and setup!=0 and not invalidOpen?setupEntry:na,title="Logged next-open setup",style=shape.circle,location=location.absolute,color=setup==1?utUp:utDn,size=size.tiny)
+plotshape(showMarks and invalidOpen?setupEntry:na,title="Open at or beyond stop",style=shape.xcross,location=location.absolute,color=color.orange,size=size.tiny)
+plot(setup,"Setup direction (+1/-1)",display=display.data_window)
+plot(setupEntry,"Setup next open",display=display.data_window)
+plot(setupStop,"Setup stop",display=display.data_window)
+plot(setupTarget,"Setup target",display=display.data_window)
+plot(invalidOpen?1:0,"Setup invalid open",display=display.data_window)
+plot(riskBudget,"Fixed planned risk (account currency)",display=display.data_window)
+plot(modelQty,"Model quantity at actual next open",display=display.data_window)
+plot(bar_index==riskBar?fillRisk:na,"Gross risk at native fill",display=display.data_window)
+
+// Read-only analytics. Nothing below this line feeds the strategy or its orders.
+const string UT_ANALYTICS = "Replay analytics"
+bool utShowDashboard = input.bool(true, "Show dashboard", group=UT_ANALYTICS)
+string utDashboardLocation = input.string("Top right", "Dashboard position", options=["Top right", "Top left", "Bottom right", "Bottom left"], group=UT_ANALYTICS)
+bool utShowActivation = input.bool(true, "Show activation labels", group=UT_ANALYTICS)
+int utKeepActivations = input.int(25, "Keep last activation labels", minval=1, maxval=200, group=UT_ANALYTICS)
+int utMinObserved = input.int(30, "Minimum prior classified exits", minval=1, group=UT_ANALYTICS)
+
+type UtExitCounts
+    varip int longTp = 0
+    varip int longSl = 0
+    varip int shortTp = 0
+    varip int shortSl = 0
+    varip int other = 0
+
+method tp(UtExitCounts counts) =>
+    counts.longTp + counts.shortTp
+
+method classified(UtExitCounts counts) =>
+    counts.tp() + counts.longSl + counts.shortSl
+
+method record(UtExitCounts counts, int direction, string tag) =>
+    if direction == 1 and tag == "Long TP"
+        counts.longTp += 1
+    else if direction == 1 and tag == "Long SL"
+        counts.longSl += 1
+    else if direction == -1 and tag == "Short TP"
+        counts.shortTp += 1
+    else if direction == -1 and tag == "Short SL"
+        counts.shortSl += 1
+    else
+        counts.other += 1
+
+type UtActivation
+    int tradeIndex
+    int entryBar
+    int side
+    float plannedEntry
+    float fillEntry
+    float stop
+    float target
+    float rewardRisk
+    int targets
+    int observations
+    string scope
+
+utObservedShare(int hits, int sampleCount) =>
+    sampleCount > 0 ? str.tostring(100.0 * hits / sampleCount, "#.0") + "% (" + str.tostring(hits) + "/" + str.tostring(sampleCount) + ")" : "— (0)"
+
+utPriorShare(UtActivation a) =>
+    if a.scope == "Unavailable"
+        "Unavailable · prior exit order"
+    else if a.scope == "Not enough data"
+        "Not enough data · pooled n=" + str.tostring(a.observations) + " / min " + str.tostring(utMinObserved)
+    else
+        utObservedShare(a.targets, a.observations) + " · " + a.scope
+
+utSideName(int side) =>
+    side == 1 ? "Long" : "Short"
+
+utPrice(float price) =>
+    na(price) ? "—" : str.tostring(price, format.mintick)
+
+utRr(float ratio) =>
+    str.tostring(ratio, "#.##") + "R"
+
+varip UtExitCounts utTotals = UtExitCounts.new()
+varip UtExitCounts utBeforeExitBar = UtExitCounts.new()
+varip int utLastExitBar = -1
+varip int utNextClosedIndex = 0
+varip int utRun = 0
+varip int utMaxRun = 0
+varip bool utStreakKnown = true
+varip float utPreviousNet = 0.0
+varip int utLastActivationIndex = -1
+varip UtActivation utLatest = na
+varip array<UtActivation> utActivationsThisBar = array.new<UtActivation>()
+varip int utActivationBufferBar = -1
+varip int utPlannedBar = na
+varip int utPlannedSide = 0
+varip float utPlannedEntry = na
+varip float utPlannedStop = na
+
+utNewActivation(int number, int entryBar, int side, float fill, bool observedOpen) =>
+    bool matchedPlan = side == utPlannedSide and not na(utPlannedBar) and entryBar >= utPlannedBar and entryBar <= utPlannedBar + 1
+    float planned = matchedPlan ? utPlannedEntry : na
+    float stop = matchedPlan ? utPlannedStop : na
+    // A native target is confirmed by the same fill callback and sided stop check as v7.
+    bool hasTarget = observedOpen and fillPass and not na(activeStop) and side * (fill - activeStop) > 0
+    if hasTarget
+        stop := activeStop
+    float target = hasTarget ? riskTarget(fill, activeStop) : na
+    bool priorKnown = entryBar >= utLastExitBar
+    UtExitCounts prior = entryBar == utLastExitBar ? utBeforeExitBar : utTotals
+    int sideTp = side == 1 ? prior.longTp : prior.shortTp
+    int sideN = sideTp + (side == 1 ? prior.longSl : prior.shortSl)
+    int pooledN = prior.classified()
+    bool sideEligible = priorKnown and sideN >= utMinObserved
+    string scope = not priorKnown ? "Unavailable" : sideEligible ? utSideName(side) : pooledN >= utMinObserved ? "Pooled" : "Not enough data"
+    UtActivation.new(number, entryBar, side, planned, fill, stop, target, rr, sideEligible ? sideTp : prior.tp(), sideEligible ? sideN : pooledN, scope)
+
+if utActivationBufferBar != bar_index
+    utActivationsThisBar.clear()
+    utActivationBufferBar := bar_index
+
+// The cursor survives repeated fill executions. Pine can trim old indices; never scan those.
+int utFirstAvailable = nz(strategy.closedtrades.first_index, 0)
+if utNextClosedIndex < utFirstAvailable
+    utNextClosedIndex := utFirstAvailable
+    utStreakKnown := false
+
+if utNextClosedIndex < strategy.closedtrades
+    int batchSize = strategy.closedtrades - utNextClosedIndex
+    float netChange = strategy.netprofit - utPreviousNet
+    float reportedSum = 0.0
+    float fees = 0.0
+    if batchSize > 1
+        for trade = utNextClosedIndex to strategy.closedtrades - 1
+            reportedSum += strategy.closedtrades.profit(trade)
+            fees += strategy.closedtrades.commission(trade)
+    // Net P&L comes from the cumulative strategy net delta for a single closure.
+    // For a batch, attribute it to individual trades only if the amounts reconcile.
+    float tolerance = 0.000001 * math.max(1.0, math.abs(netChange))
+    bool reportedIsNet = math.abs(reportedSum - netChange) <= tolerance
+    bool reportedIsGross = math.abs(reportedSum - fees - netChange) <= tolerance
+    // Both models can fit when fees are negligible. Nonzero fees then have ambiguous attribution.
+    bool batchNetKnown = reportedIsNet != reportedIsGross or (reportedIsNet and fees == 0)
+    for trade = utNextClosedIndex to strategy.closedtrades - 1
+        int direction = strategy.closedtrades.size(trade) > 0 ? 1 : -1
+        int exitBar = strategy.closedtrades.exit_bar_index(trade)
+        // If a round trip was first visible as closed, stamp it before recording its exit.
+        if trade > utLastActivationIndex
+            utLatest := utNewActivation(trade, strategy.closedtrades.entry_bar_index(trade), direction, strategy.closedtrades.entry_price(trade), false)
+            utActivationsThisBar.push(utLatest)
+            utLastActivationIndex := trade
+            utPlannedSide := 0
+        if exitBar != utLastExitBar
+            utBeforeExitBar := utTotals.copy()
+            utLastExitBar := exitBar
+        utTotals.record(direction, strategy.closedtrades.exit_comment(trade))
+        float tradeNet = batchSize == 1 ? netChange : not batchNetKnown ? na : reportedIsNet ? strategy.closedtrades.profit(trade) : strategy.closedtrades.profit(trade) - strategy.closedtrades.commission(trade)
+        if na(tradeNet)
+            utStreakKnown := false
+        else
+            utRun := tradeNet < 0 ? utRun + 1 : 0
+            utMaxRun := math.max(utMaxRun, utRun)
+    utNextClosedIndex := strategy.closedtrades
+    utPreviousNet := strategy.netprofit
+
+// Pyramiding is zero in the frozen preset. With one open trade, its sequence is the
+// number of already closed trades, which will also be its final closed-trade index.
+if strategy.opentrades == 1 and strategy.closedtrades > utLastActivationIndex
+    int side = strategy.opentrades.size(0) > 0 ? 1 : -1
+    utLatest := utNewActivation(strategy.closedtrades, strategy.opentrades.entry_bar_index(0), side, strategy.opentrades.entry_price(0), true)
+    utActivationsThisBar.push(utLatest)
+    utLastActivationIndex := strategy.closedtrades
+    utPlannedSide := 0
+
+// Observe the exact baseline submission gate after processing fills. A planned price
+// is the sizing reference at the decision close; the market fill can differ.
+if decision and strategy.position_size == 0 and not na(orderQty) and (longSignal or shortSignal)
+    utPlannedBar := bar_index
+    utPlannedSide := longSignal ? 1 : -1
+    utPlannedEntry := math.round_to_mintick(close)
+    utPlannedStop := signalStop
+
+// Drawing state rolls back with drawings. The primitive activation buffer survives
+// intrabar rollback so a label removed by rollback can be rebuilt from the same stamp.
+var array<label> utLabels = array.new<label>()
+var int utLastDrawn = -1
+if utShowActivation and utActivationsThisBar.size() > 0
+    for activation in utActivationsThisBar
+        if activation.tradeIndex > utLastDrawn
+            string title = utSideName(activation.side) + " fill · " + utRr(activation.rewardRisk)
+            string targetLine = "Target " + utPrice(activation.target) + "   Stop " + utPrice(activation.stop)
+            string entryLine = "Fill " + utPrice(activation.fillEntry) + "   Planned " + utPrice(activation.plannedEntry)
+            string labelText = title + "\n" + entryLine + "\n" + targetLine + "\nPrior TP " + utPriorShare(activation)
+            string tooltip = "Chart-loaded history only; not full-history report. Prior rate uses TP/(TP+SL) and excludes other exits and all exits on this entry bar."
+            color tint = activation.side == 1 ? #00796B : #B23C40
+            string style = activation.side == 1 ? label.style_label_up : label.style_label_down
+            if utLabels.size() >= utKeepActivations
+                label.delete(utLabels.shift())
+            utLabels.push(label.new(activation.entryBar, activation.fillEntry, labelText, style=style, color=tint, textcolor=color.white, size=size.small, tooltip=tooltip))
+            utLastDrawn := activation.tradeIndex
+
+utTableRow(table panel, int row, string heading, string value) =>
+    table.cell(panel, 0, row, heading, text_color=#B8C6D9, text_halign=text.align_left, text_size=size.small)
+    table.cell(panel, 1, row, value, text_color=#F2F6FB, text_halign=text.align_left, text_size=size.small)
+
+string utTablePosition = switch utDashboardLocation
+    "Top left" => position.top_left
+    "Bottom right" => position.bottom_right
+    "Bottom left" => position.bottom_left
+    => position.top_right
+
+var table utDashboard = utShowDashboard ? table.new(utTablePosition, 2, 8, bgcolor=#162131, frame_color=#3D526B, frame_width=1) : na
+if utShowDashboard and (barstate.islastconfirmedhistory or barstate.islast)
+    bool hasFill = not na(utLatest)
+    bool isActive = hasFill and strategy.opentrades == 1 and strategy.closedtrades == utLatest.tradeIndex
+    string tradeState = not hasFill ? "Waiting for a fill" : (isActive ? "Active " : "Latest ") + utSideName(utLatest.side)
+    string streak = utStreakKnown ? str.tostring(utRun) + " current / " + str.tostring(utMaxRun) + " max" : "Unavailable · unresolved net P&L"
+    int tpCount = utTotals.tp()
+    int slCount = utTotals.longSl + utTotals.shortSl
+    int totalClosed = tpCount + slCount + utTotals.other
+    utTableRow(utDashboard, 0, "DT UT Crossing", tradeState + " · " + utRr(rr))
+    utTableRow(utDashboard, 1, "Planned / fill entry", hasFill ? utPrice(utLatest.plannedEntry) + " / " + utPrice(utLatest.fillEntry) : "—")
+    utTableRow(utDashboard, 2, "Stop / target", hasFill ? utPrice(utLatest.stop) + " / " + utPrice(utLatest.target) : "—")
+    utTableRow(utDashboard, 3, "Prior TP at activation", hasFill ? utPriorShare(utLatest) : "—")
+    utTableRow(utDashboard, 4, "Closed TP share", utObservedShare(tpCount, tpCount + slCount) + " · TP/(TP+SL)")
+    utTableRow(utDashboard, 5, "TP / SL / other · " + str.tostring(totalClosed) + " closed", str.tostring(tpCount) + " / " + str.tostring(slCount) + " / " + str.tostring(utTotals.other))
+    utTableRow(utDashboard, 6, "Consecutive net losses", streak)
+    utTableRow(utDashboard, 7, "History", "Chart-loaded history only; not full-history report")
+
+// BEGIN UT4 chart presentation (read-only)
+plotshape(u4Matched and u4LatestBar == bar_index and u4LatestSide == 1, title="UT4 confirmed long setup", location=location.belowbar, style=shape.diamond, color=#5EC9F4, size=size.tiny)
+plotshape(u4Matched and u4LatestBar == bar_index and u4LatestSide == -1, title="UT4 confirmed short setup", location=location.abovebar, style=shape.diamond, color=#D8A5F5, size=size.tiny)
+varip string u4SetupPrior = "—"
+varip int u4StampedBar = -1
+if u4Confirmed and u4StampedBar != bar_index
+    UtExitCounts prevClosed = utLastExitBar == bar_index ? utBeforeExitBar : utTotals
+    u4SetupPrior := utObservedShare(prevClosed.tp(), prevClosed.classified())
+    u4StampedBar := bar_index
+var table u4Panel = u4Enable and u4PanelOn ? table.new(position.bottom_left, 2, 5, bgcolor=#162131, frame_color=#3D526B, frame_width=1) : na
+if u4Enable and u4PanelOn and (barstate.islastconfirmedhistory or barstate.islast)
+    utTableRow(u4Panel, 0, "UT Feature ledger", not u4Matched ? "Capture unavailable · unmatched preset" : u4Latest == "" ? "Waiting for a confirmed setup" : u4LatestStatus)
+    utTableRow(u4Panel, 1, "Latest setup ID", u4Latest == "" ? "—" : u4Latest)
+    utTableRow(u4Panel, 2, "Decision stop / target", utPrice(u4LatestStop) + " / " + utPrice(u4LatestTarget))
+    utTableRow(u4Panel, 3, "Chart prior TP · descriptive", u4SetupPrior)
+    utTableRow(u4Panel, 4, "Context probability", "Use local analyzer · Pine cannot read SQLite")
+// END UT4
