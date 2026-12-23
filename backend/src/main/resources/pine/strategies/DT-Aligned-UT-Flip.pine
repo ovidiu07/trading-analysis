@@ -1,0 +1,482 @@
+//@version=6
+// DTAUF v1.0 | Frozen research hypothesis, OANDA:XAUUSD M5. December 2026 is SEEN / in-sample.
+// Target: predict net_R_018 and net_R_048, NOT just win probability. Chronological splits only.
+// HA close = (regular open + high + low + close)/4 on the current CLOSED M5 candle; HA open
+// is recursive but irrelevant to this close-only UT. No HA security request, no future bar.
+// UT: loss = key * Wilder ATR of regular M5 OHLC. When source and prior source are both above
+// (below) prior trail, take max(prior, source-loss) (min(prior, source+loss)); otherwise reset
+// to source-loss/+loss. Flip only between non-neutral sides on a source/trail cross.
+// HTF: lookahead_off, latch exclusively when a closed M5 bar ends at the HTF candle close.
+// If a boundary bar is missing, keep the last confirmed sample until the next complete boundary.
+// PROXY (not DT Overlay/CISD): 15m confirmed EMA20 > EMA50 AND (close > last swing high
+// known on the previous 15m bar OR last two confirmed pivot highs AND lows ascend).
+// Bearish mirror; pivots use 2 left / 2 right bars; no retroactive state changes. Otherwise neutral.
+// Range: rolling high/low of N closed 15m candles. Position intentionally not clamped.
+// Session membership uses M5 bar OPEN (09:55 close at 10:00 is excluded); decision at CLOSE.
+// Orders: native market mirror at next open, estimated qty at signal close. Pine cannot know
+// the next open before submitting a market order, undo an invalid fill, or impose SL-first on
+// native OHLC ambiguity. Authoritative research ledger resolves next-open eligibility, exact
+// risk/TP, SL-first, and hypothetical controls separately. Never train from native Tester P/L.
+// No synthetic same-bar-close entries or retroactively submitted orders. See companion report.
+strategy("DT Aligned UT Flip", overlay=true, initial_capital=10000, currency=currency.USD,
+     pyramiding=0, commission_type=strategy.commission.cash_per_contract, commission_value=0,
+     slippage=0, calc_on_every_tick=false, calc_on_order_fills=true, process_orders_on_close=false,
+     fill_orders_on_standard_ohlc=true, margin_long=0, margin_short=0,
+     max_boxes_count=200, max_lines_count=100, max_labels_count=100)
+
+const string TZ = "Europe/Bucharest"
+const string CORE = "Frozen v1.0 / A-B"
+const string EXEC = "Risk / research"
+const string VIEW = "Display"
+float utKey = input.float(3.0, "UT Key", minval=0.1, step=0.5, group=CORE)
+int utATR = input.int(14, "UT ATR period", minval=1, group=CORE)
+bool useHA = input.bool(true, "Use HA close", group=CORE)
+string structureMode = input.string("Proxy", "StructureMode", options=["Proxy", "Off"], group=CORE)
+bool useStructure = input.bool(true, "UseStructure", group=CORE)
+bool usePremium = input.bool(true, "UsePremiumFilter", group=CORE)
+int rangeLen = input.int(20, "Confirmed 15m range bars", minval=1, group=CORE)
+string sessionMode = input.string("Continuous", "SessionMode", options=["Continuous", "Narrow"], group=CORE)
+string continuous = input.session("1000-1930", "Continuous session (Bucharest)", group=CORE)
+float maxSignalRangeATR = input.float(0, "MaxSignalRangeATR (0 = off)", minval=0, step=0.5, group=CORE)
+bool blackout = input.bool(false, "NYOpenBlackout 16:30–16:35", group=CORE)
+float rr = input.float(1.5, "RR", minval=0.1, step=0.1, group=CORE)
+float riskUSD = input.float(100, "RiskUSD", minval=0.01, group=EXEC)
+bool logOutside = input.bool(false, "LogOutsideSession", group=EXEC)
+bool nativeMirror = input.bool(true, "Native Tester order mirror (approximate)", group=EXEC)
+int logFrom = input.time(0, "Log signal from (inclusive)", group=EXEC)
+int logTo = input.time(timestamp("01 Jan 2099 00:00 +0000"), "Log signal until (exclusive)", group=EXEC)
+bool showTrades = input.bool(true, "Taken trade zones", group=VIEW)
+int keepTrades = input.int(50, "Retain last N drawings", minval=1, maxval=95, group=VIEW)
+color stopColor = input.color(color.new(#E53935, 83), "SL zone", group=VIEW)
+color targetColor = input.color(color.new(#00897B, 83), "TP zone", group=VIEW)
+color entryColor = input.color(color.new(#90A4AE, 0), "Entry line", group=VIEW)
+color longColor = input.color(#00897B, "Long label", group=VIEW)
+color shortColor = input.color(#E53935, "Short label", group=VIEW)
+bool showRejects = input.bool(false, "Rejected flip dots", group=VIEW)
+bool showDash = input.bool(true, "Dashboard", group=VIEW)
+
+// Canonical symbol for stable ML keys across normal chart and Bar Replay aliases.
+string canonicalSymbol = ticker.standard(syminfo.tickerid)
+bool validChart = timeframe.isminutes and timeframe.multiplier == 5 and chart.is_standard
+bool structOn = useStructure and structureMode == "Proxy"
+string effectiveStructure = structOn ? "PROXY" : "Off"
+minuteOf(int ts) => hour(ts, TZ) * 60 + minute(ts, TZ)
+dateKey(int ts) => year(ts, TZ) * 10000 + month(ts, TZ) * 100 + dayofmonth(ts, TZ)
+weekdayOK(int ts) =>
+    int d = dayofweek(ts, TZ)
+    d >= dayofweek.monday and d <= dayofweek.friday
+cutoff(int ts) => timestamp(TZ, year(ts, TZ), month(ts, TZ), dayofmonth(ts, TZ), 19, 30)
+int startMinute = int(str.tonumber(str.substring(continuous, 0, 2))) * 60 + int(str.tonumber(str.substring(continuous, 2, 4)))
+int endMinute = int(str.tonumber(str.substring(continuous, 5, 7))) * 60 + int(str.tonumber(str.substring(continuous, 7, 9)))
+entrySession(int ts) =>
+    int m = minuteOf(ts)
+    weekdayOK(ts) and m < 1170 and (sessionMode == "Narrow" ? (m >= 600 and m < 780 or m >= 990 and m < 1170) : m >= startMinute and m < endMinute)
+bool inSession = weekdayOK(time) and (sessionMode == "Narrow" ? entrySession(time) : not na(time(timeframe.period, continuous, TZ)) and minuteOf(time) < 1170)
+blacked(int ts) => blackout and minuteOf(ts) >= 990 and minuteOf(ts) < 995
+
+// Confirmed HTF snapshots. Values from a developing higher candle are never latched.
+proxy15() =>
+    float ph = ta.pivothigh(high, 2, 2)
+    float pl = ta.pivotlow(low, 2, 2)
+    float h0 = ta.valuewhen(not na(ph), ph, 0)
+    float h1 = ta.valuewhen(not na(ph), ph, 1)
+    float l0 = ta.valuewhen(not na(pl), pl, 0)
+    float l1 = ta.valuewhen(not na(pl), pl, 1)
+    float e20 = ta.ema(close, 20)
+    float e50 = ta.ema(close, 50)
+    bool bullish = e20 > e50 and (close > h0[1] or (h0 > h1 and l0 > l1))
+    bool bearish = e20 < e50 and (close < l0[1] or (h0 < h1 and l0 < l1))
+    [bullish ? 1 : bearish ? -1 : 0, ta.highest(high, rangeLen), ta.lowest(low, rangeLen), ta.atr(14), time_close]
+[rawStruct, rawHigh, rawLow, rawAtr15, rawEnd15] = request.security(syminfo.tickerid, "15", proxy15(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+[rawEma30, rawAtr30, rawEnd30] = request.security(syminfo.tickerid, "30", [ta.ema(close, 50), ta.atr(14), time_close], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+
+// Native order callbacks are distinct from decisions; historical fill passes have access
+// to the complete candle. They must never update HTF snapshots, flips, features or the ledger.
+varip int seenOpen = 0
+varip int seenClosed = 0
+varip int lastDecision = na
+bool fillPass = strategy.opentrades != seenOpen or strategy.closedtrades != seenClosed
+seenOpen := strategy.opentrades
+seenClosed := strategy.closedtrades
+bool decision = validChart and barstate.isconfirmed and not fillPass and (na(lastDecision) or lastDecision != bar_index)
+if decision
+    lastDecision := bar_index
+
+var int structure = 0
+var float rangeHigh = na
+var float rangeLow = na
+var float atr15 = na
+var float atr30 = na
+var float ema30 = na
+if decision and time_close == time_close("15") and rawEnd15 == time_close
+    structure := rawStruct
+    rangeHigh := rawHigh
+    rangeLow := rawLow
+    atr15 := rawAtr15
+if decision and time_close == time_close("30") and rawEnd30 == time_close
+    ema30 := rawEma30
+    atr30 := rawAtr30
+float width15 = rangeHigh - rangeLow
+float pos = na(width15) ? na : width15 == 0 ? 50 : 100 * (close - rangeLow) / width15
+float atr5 = ta.atr(14)
+float ema20 = ta.ema(close, 20)
+float ema50 = ta.ema(close, 50)
+float rsi14 = ta.rsi(close, 14)
+[macdLine, macdSignal, macdHist] = ta.macd(close, 12, 26, 9)
+float src = useHA ? ohlc4 : close
+float loss = utKey * ta.atr(utATR)
+var float trail = na
+float prevTrail = nz(trail[1], 0)
+float nextTrail = src > prevTrail and src[1] > prevTrail ? math.max(prevTrail, src - loss) : src < prevTrail and src[1] < prevTrail ? math.min(prevTrail, src + loss) : src > prevTrail ? src - loss : src + loss
+// Use a pure series for cross evaluation, commit state only on closing decisions.
+if decision
+    trail := nextTrail
+bool crossUp = ta.crossover(src, trail)
+bool crossDown = ta.crossunder(src, trail)
+var int utState = 0
+int sideNow = na(trail) ? 0 : src > trail ? 1 : src < trail ? -1 : 0
+int flip = decision and utState == -1 and sideNow == 1 and crossUp ? 1 : decision and utState == 1 and sideNow == -1 and crossDown ? -1 : 0
+if decision and sideNow != 0
+    utState := sideNow
+
+int day = dateKey(time)
+var int trackedDay = na
+var float dayHigh = na
+var float dayLow = na
+var int tradesToday = 0
+if decision
+    if na(trackedDay) or day != trackedDay
+        trackedDay := day
+        dayHigh := high
+        dayLow := low
+        tradesToday := 0
+    else
+        dayHigh := math.max(dayHigh, high)
+        dayLow := math.min(dayLow, low)
+
+sideName(int d) => d == 1 ? "long" : d == -1 ? "short" : "none"
+structName(int d) => d == 1 ? "bull" : d == -1 ? "bear" : "neutral"
+geom(float dist, float atr) =>
+    dist < 4.0 ? "stop_too_small" : dist > 25.0 ? "stop_too_large" : na(atr) ? "invalid_open" : dist > 3.0 * atr ? "stop_atr_cap" : "none"
+target(float entry, float sl, int dir) => entry + dir * rr * math.abs(entry - sl)
+openOK(float entry, float sl, float plannedTP, int dir) => not na(sl) and not na(plannedTP) and dir * (entry - sl) > 0 and dir * (plannedTP - entry) > 0
+jnum(float v) => na(v) ? "null" : str.tostring(v, "0.########")
+jstr(string v) => '"' + str.replace_all(str.replace_all(v, "\\", "\\\\"), '"', '\\"') + '"'
+jbool(bool v) => v ? "true" : "false"
+kv(string k, string encoded) => jstr(k) + ":" + encoded
+stamp(int ts) =>
+    int offset = (hour(ts, TZ) - hour(ts, "UTC") + 24) % 24
+    str.format_time(ts, "yyyy-MM-dd'T'HH:mm:ss", TZ) + (offset == 3 ? "+03:00" : "+02:00")
+jtime(int ts) => na(ts) ? "null" : jstr(stamp(ts))
+ret(int bars) => na(close[bars]) or close[bars] == 0 ? na : close / close[bars] - 1
+fmt(float v) => na(v) ? "—" : str.tostring(v, "#.##")
+
+type Candidate
+    string id
+    int side
+    int signalBar
+    int signalEnd
+    int expiry
+    float sl
+    float plannedTP
+    float signalAtr
+    string reject
+    bool emit
+    bool taken = false
+    bool opened = false
+    int entryTime = na
+    int entryBar = na
+    float entry = na
+    float tp = na
+    float risk = na
+    float mae = 0.0
+    float mfe = 0.0
+    box riskBox = na
+    box rewardBox = na
+    line entryLine = na
+
+var array<Candidate> pending = array.new<Candidate>()
+var array<box> stopBoxes = array.new<box>()
+var array<box> targetBoxes = array.new<box>()
+var array<line> entryLines = array.new<line>()
+var array<label> outcomeLabels = array.new<label>()
+var int modelActive = 0
+var int candidateCount = 0
+var int takenCount = 0
+var int rejectedCount = 0
+var int resolvedTaken = 0
+var int resolvedRejected = 0
+var float totalGross = 0
+var float totalNet018 = 0
+var float totalNet048 = 0
+var int lastFlipBar = na
+var int lastFlipSide = 0
+var int ambiguousCount = 0
+
+// A candidate line is immutable close-time information; taken=null for eligible pending
+// candidates. Outcome line finalizes taken/reject_reason, including invalid next opens.
+// ML features must be joined only with outcome labels; no forward data on candidate rows.
+emitCandidate(Candidate c, float stopDist, float candleRange, int prevBars, int prevSide) =>
+    float body = math.abs(close - open)
+    string row = "{" + kv("event", jstr("candidate")) + "," + kv("version", jstr("DTAUF-v1.0"))
+    row += "," + kv("candidate_id", jstr(c.id)) + "," + kv("signal_time_iso_bucharest", jtime(time_close)) + "," + kv("signal_time_unix", jnum(time_close)) + "," + kv("signal_bar_open_unix", jnum(time))
+    row += "," + kv("symbol", jstr(canonicalSymbol)) + "," + kv("tf", jstr(timeframe.period)) + "," + kv("direction", jstr(sideName(c.side)))
+    row += "," + kv("taken", c.reject == "none" ? "null" : "false") + "," + kv("reject_reason", jstr(c.reject))
+    row += "," + kv("session_minute_bucharest", jnum(minuteOf(time_close))) + "," + kv("weekday", jnum(dayofweek(time, TZ)))
+    row += "," + kv("signal_open", jnum(open)) + "," + kv("signal_high", jnum(high)) + "," + kv("signal_low", jnum(low)) + "," + kv("signal_close", jnum(close))
+    row += "," + kv("signal_range", jnum(candleRange)) + "," + kv("signal_body", jnum(body)) + "," + kv("signal_upper_wick", jnum(high - math.max(open, close))) + "," + kv("signal_lower_wick", jnum(math.min(open, close) - low))
+    row += "," + kv("close_position_in_candle", jnum(candleRange > 0 ? (close - low) / candleRange : 0.5))
+    row += "," + kv("atr14_5m", jnum(atr5)) + "," + kv("atr14_15m_confirmed", jnum(atr15)) + "," + kv("atr14_30m_confirmed", jnum(atr30))
+    row += "," + kv("ema50_30m", jnum(ema30)) + "," + kv("dist_close_ema50_usd", jnum(close - ema30)) + "," + kv("dist_close_ema50_atr", jnum(atr5 > 0 ? (close - ema30) / atr5 : na))
+    row += "," + kv("structure_15m", jstr(structName(structure))) + "," + kv("structure_mode", jstr(effectiveStructure))
+    row += "," + kv("premium_pos_pct", jnum(pos)) + "," + kv("range15_high", jnum(rangeHigh)) + "," + kv("range15_low", jnum(rangeLow)) + "," + kv("range15_width", jnum(width15))
+    row += "," + kv("ut_line", jnum(trail)) + "," + kv("ut_key", jnum(utKey)) + "," + kv("ut_atr_period", jnum(utATR)) + "," + kv("use_ha", jbool(useHA)) + "," + kv("bars_since_prev_flip", jnum(prevBars)) + "," + kv("prev_flip_direction", jstr(sideName(prevSide)))
+    row += "," + kv("sl_price", jnum(c.sl)) + "," + kv("stop_distance_usd", jnum(stopDist)) + "," + kv("stop_distance_atr", jnum(atr5 > 0 ? stopDist / atr5 : na)) + "," + kv("tp_price_planned", jnum(c.plannedTP)) + "," + kv("rr_planned", jnum(rr))
+    row += "," + kv("ema20_5m", jnum(ema20)) + "," + kv("ema50_5m", jnum(ema50)) + "," + kv("rsi14_5m", jnum(rsi14)) + "," + kv("macd_hist_5m", jnum(macdHist))
+    row += "," + kv("dist_to_day_high", jnum(dayHigh - close)) + "," + kv("dist_to_day_low", jnum(close - dayLow)) + "," + kv("day_range_so_far", jnum(dayHigh - dayLow)) + "," + kv("minutes_since_session_open", jnum(minuteOf(time_close) - (sessionMode == "Narrow" ? 600 : startMinute)))
+    row += "," + kv("prev_5m_return", jnum(ret(1))) + "," + kv("prev_15m_return", jnum(ret(3))) + "," + kv("prev_60m_return", jnum(ret(12)))
+    row += "," + kv("spread_proxy_note", jstr("not_available_in_pine")) + "," + kv("session_mode", jstr(sessionMode)) + "," + kv("continuous_session", jstr(continuous)) + "," + kv("premium_filter", jbool(usePremium)) + "," + kv("range15_bars", jnum(rangeLen)) + "," + kv("ny_open_blackout", jbool(blackout)) + "," + kv("max_signal_range_atr", jnum(maxSignalRangeATR)) + "," + kv("risk_usd", jnum(riskUSD)) + "}"
+    log.info("{0}", row)
+
+emitOutcome(Candidate c, float exitPrice, int exitTime, string why, bool ambiguous) =>
+    float gross = c.opened ? c.side * (exitPrice - c.entry) / c.risk : na
+    float cost018 = c.opened ? 0.18 / c.risk : na
+    float cost048 = c.opened ? 0.48 / c.risk : na
+    string row = "{" + kv("event", jstr("outcome")) + "," + kv("version", jstr("DTAUF-v1.0")) + "," + kv("candidate_id", jstr(c.id)) + "," + kv("taken", jbool(c.taken)) + "," + kv("reject_reason", jstr(c.reject))
+    row += "," + kv("entry_time", jtime(c.taken ? c.entryTime : na)) + "," + kv("entry_time_unix", jnum(c.taken ? c.entryTime : na)) + "," + kv("entry_price", jnum(c.taken ? c.entry : na)) + "," + kv("exit_time", jtime(c.taken ? exitTime : na)) + "," + kv("exit_time_unix", jnum(c.taken ? exitTime : na)) + "," + kv("exit_price", jnum(c.taken ? exitPrice : na))
+    row += "," + kv("exit_reason", jstr(c.taken ? why : why == "invalid" ? "invalid" : "not_taken")) + "," + kv("gross_R", jnum(c.taken ? gross : na)) + "," + kv("cost_R_018", jnum(c.taken ? cost018 : na)) + "," + kv("cost_R_048", jnum(c.taken ? cost048 : na)) + "," + kv("net_R_018", jnum(c.taken ? gross - cost018 : na)) + "," + kv("net_R_048", jnum(c.taken ? gross - cost048 : na))
+    row += "," + kv("mae_R", jnum(c.taken ? c.mae : na)) + "," + kv("mfe_R", jnum(c.taken ? c.mfe : na)) + "," + kv("bars_held", jnum(c.taken ? bar_index - c.entryBar + 1 : na)) + "," + kv("ambiguous_exit", jbool(ambiguous))
+    row += "," + kv("qty", jnum(c.taken ? riskUSD / c.risk : na)) + "," + kv("sl_price", jnum(c.sl)) + "," + kv("tp_price", jnum(c.taken ? c.tp : na)) + "," + kv("stop_distance_usd", jnum(c.taken ? c.risk : na))
+    row += "," + kv("hypo_gross_R", jnum(not c.taken ? gross : na)) + "," + kv("hypo_exit_reason", c.taken ? "null" : jstr(why)) + "," + kv("hypo_entry_time", jtime(not c.taken ? c.entryTime : na)) + "," + kv("hypo_entry_price", jnum(not c.taken ? c.entry : na)) + "," + kv("hypo_exit_time", jtime(not c.taken and c.opened ? exitTime : na)) + "," + kv("hypo_exit_price", jnum(not c.taken ? exitPrice : na))
+    row += "," + kv("hypo_net_R_018", jnum(not c.taken ? gross - cost018 : na)) + "," + kv("hypo_net_R_048", jnum(not c.taken ? gross - cost048 : na)) + "," + kv("hypo_mae_R", jnum(not c.taken and c.opened ? c.mae : na)) + "," + kv("hypo_mfe_R", jnum(not c.taken and c.opened ? c.mfe : na)) + "," + kv("hypo_bars_held", jnum(not c.taken and c.opened ? bar_index - c.entryBar + 1 : na)) + "}"
+    log.info("{0}", row)
+
+// Draw only ledger-taken positions, not rejected candidates or hypothetical controls.
+drawEntry(Candidate c) =>
+    if showTrades
+        c.riskBox := box.new(bar_index, math.max(c.sl, c.entry), bar_index + 1, math.min(c.sl, c.entry), border_color=stopColor, bgcolor=stopColor)
+        c.rewardBox := box.new(bar_index, math.max(c.tp, c.entry), bar_index + 1, math.min(c.tp, c.entry), border_color=targetColor, bgcolor=targetColor)
+        c.entryLine := line.new(bar_index, c.entry, bar_index + 1, c.entry, color=entryColor)
+        stopBoxes.push(c.riskBox)
+        targetBoxes.push(c.rewardBox)
+        entryLines.push(c.entryLine)
+        if stopBoxes.size() > keepTrades
+            box.delete(stopBoxes.shift())
+            box.delete(targetBoxes.shift())
+            line.delete(entryLines.shift())
+
+// Native mirror: order submit uses signal-only information; fill callback uses ONLY the
+// actual fill price and frozen geometry. Invalid native fills are flattened immediately,
+// but still exist in the native Tester. Exact ledger never counts these as taken.
+varip float nativeSL = na
+varip float nativePlannedTP = na
+varip float nativeATR = na
+varip int nativeExpected = na
+varip int nativeCutoff = na
+varip int nativeInvalid = 0
+if validChart and nativeMirror and fillPass and strategy.position_size != 0
+    int dir = strategy.position_size > 0 ? 1 : -1
+    float filled = strategy.position_avg_price
+    bool validNative = time == nativeExpected and entrySession(time) and openOK(filled, nativeSL, nativePlannedTP, dir) and geom(math.abs(filled - nativeSL), nativeATR) == "none"
+    if validNative
+        strategy.exit("Bracket", from_entry="UT", stop=nativeSL, limit=target(filled, nativeSL, dir), comment_profit="TP", comment_loss="SL", disable_alert=true)
+    else
+        nativeInvalid += 1
+        strategy.close("UT", comment="INVALID_OPEN (native only)", immediately=true, disable_alert=true)
+if decision and nativeMirror and strategy.position_size != 0 and time_close >= nativeCutoff
+    strategy.close("UT", comment="TIME", immediately=true, disable_alert=true)
+
+// Resolve pending next-open entries and active outcomes on CLOSED bars, using only
+// the known open, then conservative OHLC outcomes. Reject controls share SL/TP/time
+// mechanics but deliberately bypass the failed entry gate (including size/ATR gates),
+// unless no executable session open or invalid geometry exists.
+bool rejectedDot = false
+if decision and pending.size() > 0
+    for i = pending.size() - 1 to 0
+        Candidate c = pending.get(i)
+        bool finished = false
+        int exitTime = na
+        float exitPrice = na
+        string why = "not_taken"
+        bool ambiguous = false
+        if not c.opened and bar_index > c.signalBar
+            bool onTime = time == c.signalEnd and entrySession(time) and time < c.expiry
+            bool validOpen = onTime and openOK(open, c.sl, c.plannedTP, c.side)
+            if not validOpen
+                if c.reject == "none"
+                    c.reject := "invalid_open"
+                    rejectedCount += 1
+                    rejectedDot := true
+                why := "invalid"
+                finished := true
+            else
+                c.opened := true
+                c.entry := open
+                c.entryTime := time
+                c.entryBar := bar_index
+                c.risk := math.abs(open - c.sl)
+                c.tp := target(open, c.sl, c.side)
+                if c.reject == "none"
+                    string atOpen = geom(c.risk, c.signalAtr)
+                    if atOpen != "none"
+                        c.reject := atOpen
+                    else if tradesToday > 0 or modelActive > 0
+                        c.reject := "already_traded_today"
+                    if c.reject == "none"
+                        c.taken := true
+                        takenCount += 1
+                        modelActive += 1
+                        tradesToday += 1
+                        drawEntry(c)
+                    else
+                        rejectedCount += 1
+                        rejectedDot := true
+        if c.opened
+            // A missing session-end bar exits at the first next available open.
+            // A gap through a bracket fills at that open. Intrabar dual-hit is SL-first.
+            bool gapStop = c.side * (open - c.sl) <= 0
+            bool gapTP = c.side * (open - c.tp) >= 0
+            bool slHit = c.side == 1 ? low <= c.sl : high >= c.sl
+            bool tpHit = c.side == 1 ? high >= c.tp : low <= c.tp
+            float adverse = c.side == 1 ? low : high
+            float favorable = c.side == 1 ? high : low
+            float openR = c.side * (open - c.entry) / c.risk
+            c.mae := math.max(c.mae, -openR)
+            c.mfe := math.max(c.mfe, openR)
+            if time >= c.expiry or gapStop or gapTP
+                finished := true
+                why := time >= c.expiry ? "time" : gapStop ? "sl" : "tp"
+                exitPrice := open
+                exitTime := time
+            else if slHit or tpHit
+                finished := true
+                ambiguous := slHit and tpHit
+                why := slHit ? "sl" : "tp"
+                exitPrice := slHit ? c.sl : c.tp
+                // Intrabar time is unknown; store detection at bar close, not invented ticks.
+                exitTime := time_close
+                // Only known excursions up to exit; do not use potentially post-exit extreme.
+                c.mae := math.max(c.mae, slHit ? 1.0 : 0.0)
+                c.mfe := math.max(c.mfe, slHit ? 0.0 : rr)
+            else
+                c.mae := math.max(c.mae, -c.side * (adverse - c.entry) / c.risk)
+                c.mfe := math.max(c.mfe, c.side * (favorable - c.entry) / c.risk)
+                if time_close >= c.expiry
+                    finished := true
+                    why := "time"
+                    exitPrice := close
+                    exitTime := time_close
+            if c.taken and showTrades
+                box.set_right(c.riskBox, bar_index + 1)
+                box.set_right(c.rewardBox, bar_index + 1)
+                line.set_x2(c.entryLine, bar_index + 1)
+        if finished
+            if c.emit
+                emitOutcome(c, exitPrice, exitTime, why, ambiguous)
+            if c.taken
+                modelActive -= 1
+                resolvedTaken += 1
+                float gross = c.side * (exitPrice - c.entry) / c.risk
+                totalGross += gross
+                totalNet018 += gross - 0.18 / c.risk
+                totalNet048 += gross - 0.48 / c.risk
+                ambiguousCount += ambiguous ? 1 : 0
+                if showTrades
+                    label mark = label.new(bar_index, exitPrice, (c.side == 1 ? "Long " : "Short ") + (gross > 0 ? "+" : "") + str.tostring(gross, "0.##") + "R", style=c.side == 1 ? label.style_label_down : label.style_label_up, color=c.side == 1 ? longColor : shortColor, textcolor=color.white, size=size.tiny)
+                    outcomeLabels.push(mark)
+                    if outcomeLabels.size() > keepTrades
+                        label.delete(outcomeLabels.shift())
+            else
+                resolvedRejected += 1
+            pending.remove(i)
+
+// Every flip is counted and the pre-entry features are frozen at signal CLOSE.
+bool loggedFlip = decision and flip != 0 and (inSession or logOutside)
+if loggedFlip
+    candidateCount += 1
+    float sl = math.round_to_mintick(trail - flip * syminfo.mintick)
+    float stopDist = math.abs(close - sl)
+    float plannedTP = target(close, sl, flip)
+    bool biasOK = not na(ema30) and (flip == 1 ? close > ema30 : close < ema30) and (not structOn or structure == flip)
+    bool premiumOK = not usePremium or not na(pos) and (flip == 1 ? pos <= 85 : pos >= 15)
+    bool sessionOK = inSession and entrySession(time_close)
+    string reason = "none"
+    if not sessionOK
+        reason := "outside_session"
+    else if tradesToday > 0 or modelActive > 0
+        reason := "already_traded_today"
+    else if blacked(time_close)
+        reason := "blackout"
+    else if not biasOK
+        reason := "bias_conflict"
+    else if not premiumOK
+        reason := flip == 1 ? "premium_extreme" : "discount_extreme"
+    else if na(atr5) or na(sl) or flip * (close - sl) <= 0
+        reason := "invalid_open"
+    else if maxSignalRangeATR > 0 and high - low > maxSignalRangeATR * atr5
+        reason := "signal_range"
+    else
+        reason := geom(stopDist, atr5)
+    bool emit = time_close >= logFrom and time_close < logTo
+    string id = canonicalSymbol + "|" + str.tostring(time_close) + "|" + sideName(flip)
+    Candidate c = Candidate.new(id, flip, bar_index, time_close, cutoff(time), sl, plannedTP, atr5, reason, emit)
+    if emit
+        emitCandidate(c, stopDist, high - low, na(lastFlipBar) ? na : bar_index - lastFlipBar, lastFlipSide)
+    if reason != "none"
+        rejectedCount += 1
+        rejectedDot := true
+    if not sessionOK or na(sl) or na(plannedTP)
+        // Outside-window candidates cannot have a same-session executable next open.
+        if emit
+            emitOutcome(c, na, na, "invalid", false)
+        resolvedRejected += 1
+    else
+        pending.push(c)
+        if reason == "none" and nativeMirror and strategy.position_size == 0
+            nativeSL := sl
+            nativePlannedTP := plannedTP
+            nativeATR := atr5
+            nativeExpected := time_close
+            nativeCutoff := cutoff(time)
+            strategy.entry("UT", flip == 1 ? strategy.long : strategy.short, qty=riskUSD / stopDist, disable_alert=true)
+if decision and flip != 0
+    lastFlipBar := bar_index
+    lastFlipSide := flip
+
+plotshape(showRejects and rejectedDot, "Rejected flip / open", shape.circle, location.bottom, color=color.gray, size=size.tiny)
+plot(validChart ? flip : na, "UT flip (+1/-1)", display=display.data_window)
+plot(validChart ? ema30 : na, "Confirmed EMA50 30m", display=display.data_window)
+plot(validChart ? structure : na, "15m PROXY state", display=display.data_window)
+plot(validChart ? pos : na, "Premium position %", display=display.data_window)
+plot(validChart ? trail : na, "UT trail (internal)", display=display.data_window)
+plot(validChart ? candidateCount : na, "Candidate count", display=display.data_window)
+plot(validChart ? takenCount : na, "Ledger taken count", display=display.data_window)
+plot(validChart ? rejectedCount : na, "Ledger rejected count", display=display.data_window)
+plot(validChart ? totalGross : na, "Ledger cumulative gross R", display=display.data_window)
+plot(validChart ? totalNet018 : na, "Ledger cumulative net R 0.18", display=display.data_window)
+plot(validChart ? totalNet048 : na, "Ledger cumulative net R 0.48", display=display.data_window)
+
+var table dash = table.new(position.top_right, 2, 14, bgcolor=color.new(#111827, 8), frame_color=#374151, frame_width=1)
+drow(int r, string labelText, string value, color ink=color.white) =>
+    table.cell(dash, 0, r, labelText, text_color=#9CA3AF, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(dash, 1, r, value, text_color=ink, text_size=size.tiny, text_halign=text.align_right)
+if barstate.islast
+    if showDash or not validChart
+        bool longBias = close > ema30 and (not structOn or structure == 1)
+        bool shortBias = close < ema30 and (not structOn or structure == -1)
+        drow(0, "DT Aligned UT Flip", validChart ? "v1.0 • RESEARCH" : "Use 5m standard OHLC", validChart ? color.white : color.orange)
+        drow(1, "Bias", longBias ? "Long" : shortBias ? "Short" : "Conflict", longBias ? longColor : shortBias ? shortColor : color.orange)
+        drow(2, "EMA50 30m", fmt(ema30))
+        drow(3, "15m " + effectiveStructure, structName(structure))
+        drow(4, "Premium %", fmt(pos))
+        drow(5, "UT / HA", structName(utState) + " | " + fmt(utKey) + "/" + str.tostring(utATR) + " | " + (useHA ? "HA OHLC4" : "Close"))
+        drow(6, "Lookahead", "OFF HTF • HA local")
+        drow(7, "Bucharest " + sessionMode, inSession ? "In session" : "Out of session")
+        drow(8, "Trades today", str.tostring(tradesToday) + " / 1")
+        drow(9, "A/B", effectiveStructure + " | Premium " + (usePremium ? "ON" : "OFF"))
+        drow(10, "Other toggles", "Range " + fmt(maxSignalRangeATR) + " | NY " + (blackout ? "OFF 5m" : "no blackout") + " | Outside " + (logOutside ? "ON" : "OFF"))
+        drow(11, "Ledger closed n / gross R", str.tostring(resolvedTaken) + " / " + fmt(totalGross))
+        drow(12, "Net R $0.18 / $0.48", fmt(totalNet018) + " / " + fmt(totalNet048))
+        drow(13, "Native mirror (approx.)", (nativeMirror ? "ON" : "OFF") + " | Invalid " + str.tostring(nativeInvalid) + " | RR " + fmt(rr))
+    else
+        table.clear(dash, 0, 0, 1, 13)
